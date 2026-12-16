@@ -12,6 +12,7 @@
                        (=디스코드ID 는 생략 가능. 생략하면 멘션 대신 닉네임 표시)
 """
 
+import csv
 import json
 import os
 import sys
@@ -39,6 +40,10 @@ LIVE_STYLE = "text"      # 게임 시작 알림 모양: "text"(2칸 글자) 또�
 NAME_MAX = 8             # text 모양에서 닉네임 최대 글자 수 (넘으면 … 처리, 줄바꿈 방지)
 STREAK_ALERT = 3         # 몇 연승부터 알릴지
 BEST_KILLS_MIN = 10      # 최고 킬 경신 알림의 최소 킬 수
+MASTERY_STEP = 5         # 숙련도 레벨이 5, 10, 15 ... 를 넘을 때 축하
+DAY_START_HOUR = 6       # 하루의 기준 시각 (KST). 새벽 게임까지 '어제'로 묶기 위함
+DATA_PATH = os.path.join(os.path.dirname(os.environ.get("STATE_PATH", "state/state.json")) or ".",
+                         "matches.csv")  # 포트폴리오용 경기 데이터 누적 파일
 
 QUEUE_NAMES = {
     420: "개인/2인 랭크",
@@ -91,7 +96,7 @@ def load_state():
             state = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         state = {}
-    for key in ("puuids", "seen", "streak", "best_kills"):
+    for key in ("puuids", "seen", "streak", "best_kills", "rank", "mastery"):
         state.setdefault(key, {})
     state.setdefault("announced", [])
     return state
@@ -436,6 +441,274 @@ def check_live_games(friends, state, champs_by_id, champ_ver=None):
     return sent
 
 
+# ---------------------------------------------------------------- 공통 도우미
+def mention(rid):
+    """(멘션 문구, 디스코드 ID 또는 None)"""
+    did = DISCORD_IDS.get(rid)
+    return (f"<@{did}>", did) if did else (f"**{display_name(rid)}**", None)
+
+
+def summary_window(now=None):
+    """하루 기준 시각(DAY_START_HOUR)으로 자른 '오늘의 시작' 시각."""
+    now = now or datetime.now(KST)
+    start = now.replace(hour=DAY_START_HOUR, minute=0, second=0, microsecond=0)
+    if now < start:
+        start -= timedelta(days=1)
+    return start
+
+
+# ---------------------------------------------------------------- 숙련도
+def check_mastery(puuid, champion_id, champ_ko, state):
+    """챔피언 숙련도가 5, 10, 15 ... 단계를 넘었으면 축하 문구를 돌려준다."""
+    if champion_id is None:
+        return None
+    data = riot_get(
+        f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/by-champion/{champion_id}",
+        host=KR_HOST,
+    )
+    if not data:
+        return None
+    level = data.get("championLevel", 0)
+    store = state["mastery"].setdefault(puuid, {})
+    prev = store.get(str(champion_id))
+    store[str(champion_id)] = level
+    if prev is not None and level // MASTERY_STEP > prev // MASTERY_STEP:
+        return f"✨ {champ_ko} 숙련도 {level // MASTERY_STEP * MASTERY_STEP} 달성"
+    return None
+
+
+# ---------------------------------------------------------------- 승급 알림
+TIER_KO = {"IRON": "아이언", "BRONZE": "브론즈", "SILVER": "실버", "GOLD": "골드",
+           "PLATINUM": "플래티넘", "EMERALD": "에메랄드", "DIAMOND": "다이아몬드",
+           "MASTER": "마스터", "GRANDMASTER": "그랜드마스터", "CHALLENGER": "챌린저"}
+TIER_ORDER = TIERS + ["MASTER", "GRANDMASTER", "CHALLENGER"]
+DIV_NUM = {"IV": 4, "III": 3, "II": 2, "I": 1}
+QUEUE_TYPE_KO = {"RANKED_SOLO_5x5": "개인/2인 랭크", "RANKED_FLEX_SR": "자유 랭크"}
+
+
+def tier_value(tier, rank):
+    if tier not in TIER_ORDER:
+        return -1
+    i = TIER_ORDER.index(tier)
+    if tier in APEX_TIERS:
+        return len(TIERS) * 4 + (i - len(TIERS))
+    return i * 4 + DIVISION.get(rank, 0)
+
+
+def tier_text(tier, rank):
+    name = TIER_KO.get(tier, tier)
+    return name if tier in APEX_TIERS else f"{name} {DIV_NUM.get(rank, '')}"
+
+
+def check_promotions(friends, state):
+    """티어가 오르거나 배치를 마치면 축하 메시지. 강등은 알리지 않음."""
+    sent = 0
+    for puuid, rid in friends.items():
+        entries = riot_get(f"/lol/league/v4/entries/by-puuid/{puuid}", host=KR_HOST)
+        if entries is None:
+            continue
+        now = {e["queueType"]: {"tier": e.get("tier"), "rank": e.get("rank")}
+               for e in entries if e.get("queueType") in QUEUE_TYPE_KO}
+        first_check = puuid not in state["rank"]
+        prev_all = state["rank"].get(puuid, {})
+        state["rank"][puuid] = now
+        if first_check:
+            continue  # 처음 확인할 때는 기준만 저장
+
+        for qtype, cur in now.items():
+            prev = prev_all.get(qtype)
+            text, did = mention(rid)
+            queue = QUEUE_TYPE_KO[qtype]
+            if prev is None:
+                msg = f"🎉 {text} 님 {queue} 배치 완료! **{tier_text(cur['tier'], cur['rank'])}**"
+            elif tier_value(cur["tier"], cur["rank"]) > tier_value(prev["tier"], prev["rank"]):
+                msg = (f"🎉 {text} 님 {queue} 승급! "
+                       f"{tier_text(prev['tier'], prev['rank'])} → **{tier_text(cur['tier'], cur['rank'])}**")
+            else:
+                continue
+            post_webhook({"username": BOT_NAME, "content": msg,
+                          "allowed_mentions": {"users": [did] if did else []}})
+            sent += 1
+            time.sleep(1)
+    return sent
+
+
+# ---------------------------------------------------------------- 경기 데이터 저장 (포트폴리오용)
+CSV_FIELDS = ["match_id", "game_end_kst", "queue_id", "queue_name", "duration_s",
+              "riot_id", "puuid", "champion_id", "champion", "team_id", "position", "win",
+              "kills", "deaths", "assists", "cs", "damage", "gold", "vision_score",
+              "penta", "quadra", "friends_in_match"]
+
+
+def log_match(match, friends, champs_by_name):
+    info = match["info"]
+    end_ts = info.get("gameEndTimestamp") or info.get("gameCreation", 0)
+    end_kst = datetime.fromtimestamp(end_ts / 1000, KST).isoformat(timespec="seconds")
+    in_match = [p for p in info["participants"] if p["puuid"] in friends]
+    rows = []
+    for p in in_match:
+        champ_ko = champs_by_name.get(p["championName"].lower(), (None, p["championName"]))[1]
+        rows.append({
+            "match_id": match["metadata"]["matchId"],
+            "game_end_kst": end_kst,
+            "queue_id": info.get("queueId"),
+            "queue_name": QUEUE_NAMES.get(info.get("queueId"), "기타 모드"),
+            "duration_s": info.get("gameDuration", 0),
+            "riot_id": friends[p["puuid"]],
+            "puuid": p["puuid"],
+            "champion_id": p.get("championId"),
+            "champion": champ_ko,
+            "team_id": p.get("teamId"),
+            "position": p.get("teamPosition", ""),
+            "win": int(bool(p.get("win"))),
+            "kills": p["kills"], "deaths": p["deaths"], "assists": p["assists"],
+            "cs": p.get("totalMinionsKilled", 0) + p.get("neutralMinionsKilled", 0),
+            "damage": p.get("totalDamageDealtToChampions", 0),
+            "gold": p.get("goldEarned", 0),
+            "vision_score": p.get("visionScore", 0),
+            "penta": p.get("pentaKills", 0),
+            "quadra": p.get("quadraKills", 0),
+            "friends_in_match": len(in_match),
+        })
+    os.makedirs(os.path.dirname(DATA_PATH) or ".", exist_ok=True)
+    new_file = not os.path.exists(DATA_PATH)
+    with open(DATA_PATH, "a", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        if new_file:
+            w.writeheader()
+        w.writerows(rows)
+
+
+def read_rows(start, end):
+    if not os.path.exists(DATA_PATH):
+        return []
+    out = []
+    with open(DATA_PATH, encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            t = datetime.fromisoformat(r["game_end_kst"])
+            if start <= t < end and r["queue_id"] != "0":
+                for k in ("win", "kills", "deaths", "assists", "cs", "damage",
+                          "penta", "quadra", "friends_in_match", "duration_s"):
+                    r[k] = int(r[k])
+                out.append(r)
+    return out
+
+
+# ---------------------------------------------------------------- 하루·주간 요약
+def kda_of(r):
+    return (r["kills"] + r["assists"]) / max(r["deaths"], 1)
+
+
+def highlight_lines(rows):
+    lines = []
+    top_dmg = max(rows, key=lambda r: r["damage"])
+    lines.append(f"💥 최다 딜: **{display_name(top_dmg['riot_id'])}** "
+                 f"{top_dmg['champion']} {top_dmg['damage']:,}")
+    top_kda = max(rows, key=kda_of)
+    lines.append(f"🎯 최고 KDA: **{display_name(top_kda['riot_id'])}** {top_kda['champion']} "
+                 f"{top_kda['kills']}/{top_kda['deaths']}/{top_kda['assists']}")
+    for r in rows:
+        if r["penta"]:
+            lines.append(f"🏆 펜타킬: **{display_name(r['riot_id'])}** {r['champion']}")
+        elif r["quadra"]:
+            lines.append(f"⚡ 쿼드라킬: **{display_name(r['riot_id'])}** {r['champion']}")
+    return lines
+
+
+def team_results(rows):
+    """친구 2명 이상이 함께한 판의 (승, 패)."""
+    by_match = {}
+    for r in rows:
+        if r["friends_in_match"] >= 2 and r["queue_id"] != "1700":
+            by_match.setdefault(r["match_id"], r["win"])
+    wins = sum(by_match.values())
+    return wins, len(by_match) - wins
+
+
+def send_daily_summary(state, now=None):
+    today_start = summary_window(now)
+    key = today_start.date().isoformat()
+    if state.get("last_daily") == key:
+        return 0
+    state["last_daily"] = key
+    rows = read_rows(today_start - timedelta(days=1), today_start)
+    if not rows:
+        return 0
+
+    matches = len({r["match_id"] for r in rows})
+    w, l = team_results(rows)
+    lines = [f"🎮 총 **{matches}판**"]
+    if w + l:
+        lines.append(f"🤝 함께한 판 {w + l}판 · **{w}승 {l}패**")
+    lines += highlight_lines(rows)
+    post_webhook({"username": BOT_NAME, "embeds": [{
+        "title": "🌅 어제의 롤 요약",
+        "description": "\n".join(lines),
+        "color": 0xF1C40F,
+    }]})
+    return 1
+
+
+def send_weekly_report(state, now=None):
+    today_start = summary_window(now)
+    monday = today_start - timedelta(days=today_start.weekday())
+    key = monday.date().isoformat()
+    if state.get("last_weekly") == key:
+        return 0
+    state["last_weekly"] = key
+    rows = read_rows(monday - timedelta(days=7), monday)
+    if not rows:
+        return 0
+
+    # 플레이어별 요약 (판 수 순서로 나열, 순위 매기기 없음)
+    players = {}
+    for r in rows:
+        players.setdefault(r["riot_id"], []).append(r)
+    player_lines = []
+    for rid, rs in sorted(players.items(), key=lambda x: -len(x[1])):
+        champs = {}
+        for r in rs:
+            champs[r["champion"]] = champs.get(r["champion"], 0) + 1
+        most = max(champs, key=champs.get)
+        player_lines.append(f"**{display_name(rid)}** · {len(rs)}판 {sum(r['win'] for r in rs)}승 · 모스트 {most}")
+
+    # MVP: 가장 많이 이긴 사람 (동률이면 평균 KDA)
+    def mvp_key(item):
+        rs = item[1]
+        return (sum(r["win"] for r in rs), sum(kda_of(r) for r in rs) / len(rs))
+    mvp_rid, mvp_rows = max(players.items(), key=mvp_key)
+
+    # 베스트 듀오: 함께 가장 많이 이긴 두 사람 (2판 이상)
+    by_match = {}
+    for r in rows:
+        by_match.setdefault(r["match_id"], []).append(r)
+    duos = {}
+    for rs in by_match.values():
+        names = sorted({r["riot_id"] for r in rs})
+        win = rs[0]["win"]
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                g, wcount = duos.get((names[i], names[j]), (0, 0))
+                duos[(names[i], names[j])] = (g + 1, wcount + win)
+    duos = {k: v for k, v in duos.items() if v[0] >= 2 and v[1] > 0}
+
+    lines = [f"🎮 이번 주 총 **{len(by_match)}판**", ""]
+    lines += player_lines
+    lines += ["", f"👑 이번 주 MVP: **{display_name(mvp_rid)}** "
+                  f"({sum(r['win'] for r in mvp_rows)}승)"]
+    if duos:
+        (a, b), (g, wcount) = max(duos.items(), key=lambda x: (x[1][1], x[1][0]))
+        lines.append(f"🤝 베스트 듀오: **{display_name(a)} + {display_name(b)}** ({g}판 {wcount}승)")
+    lines += highlight_lines(rows)
+
+    post_webhook({"username": BOT_NAME, "embeds": [{
+        "title": "📅 주간 롤 리포트",
+        "description": "\n".join(lines),
+        "color": 0x9B59B6,
+    }]})
+    return 1
+
+
 # ---------------------------------------------------------------- 게임 결과 알림
 def fmt_duration(seconds):
     return f"{seconds // 60}분 {seconds % 60:02d}초"
@@ -484,6 +757,10 @@ def build_result_embed(match, friends, state, champ_ver, champs):
         if prev_best is not None and k > prev_best and k >= BEST_KILLS_MIN:
             highlights.append(f"📈 최고 킬 기록 경신 ({k}킬)")
         state["best_kills"][puuid] = max(prev_best or 0, k)
+
+        mastery_msg = check_mastery(puuid, p.get("championId"), champ_ko, state)
+        if mastery_msg:
+            highlights.append(mastery_msg)
 
         if queue_id not in NO_STREAK_QUEUES:
             streak = state["streak"].get(puuid, 0)
@@ -578,14 +855,22 @@ def main():
             continue
         embed = build_result_embed(m, friends, state, champ_ver, champs_by_name)
         post_webhook({"username": BOT_NAME, "embeds": [embed]})
+        log_match(m, friends, champs_by_name)
         results_sent += 1
         time.sleep(1)
 
-    # 4) 진행 중인 게임 시작 알림
+    # 4) 승급·배치 완료 알림
+    promos_sent = check_promotions(friends, state)
+
+    # 5) 진행 중인 게임 시작 알림
     starts_sent = check_live_games(friends, state, champs_by_id, champ_ver)
 
+    # 6) 하루 요약 (매일 DAY_START_HOUR 이후 첫 실행) / 주간 리포트 (월요일 같은 시각)
+    summaries_sent = send_daily_summary(state) + send_weekly_report(state)
+
     save_state(state)
-    print(f"완료: 플레이어 {len(friends)}명 확인, 시작 알림 {starts_sent}개, 결과 알림 {results_sent}개 전송")
+    print(f"완료: 플레이어 {len(friends)}명 확인, 시작 알림 {starts_sent}개, 결과 알림 {results_sent}개, "
+          f"승급 알림 {promos_sent}개, 요약 {summaries_sent}개 전송")
 
 
 if __name__ == "__main__":
