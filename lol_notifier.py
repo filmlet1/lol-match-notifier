@@ -30,7 +30,7 @@ STATE_PATH = os.environ.get("STATE_PATH", "state/state.json")
 
 ASIA_HOST = "https://asia.api.riotgames.com"  # Account-V1, Match-V5
 KR_HOST = "https://kr.api.riotgames.com"      # Spectator-V5, League-V4
-BOT_NAME = "전적 알림"
+BOT_NAME = "롤 악귀 감시자"
 KST = timezone(timedelta(hours=9))
 
 MATCHES_PER_CHECK = 10   # 실행마다 플레이어별로 확인할 최근 경기 수
