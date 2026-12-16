@@ -2,7 +2,7 @@ name: LoL match notifier
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # 10분마다 (GitHub 사정에 따라 몇 분 늦을 수 있음)
+    - cron: "*/5 * * * *"   # 10분마다 (GitHub 사정에 따라 몇 분 늦을 수 있음)
   workflow_dispatch:          # Actions 탭에서 수동 실행 가능
 
 concurrency:
