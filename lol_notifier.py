@@ -17,9 +17,11 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from urllib.parse import quote
 
 import requests
+from PIL import Image, ImageDraw, ImageFont
 
 API_KEY = os.environ["RIOT_API_KEY"].strip()
 WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"].strip()
@@ -98,9 +100,17 @@ def save_state(state):
 
 
 # ---------------------------------------------------------------- 디스코드
-def post_webhook(payload):
+def post_webhook(payload, image_bytes=None, filename="image.png"):
     for _ in range(5):
-        r = requests.post(WEBHOOK_URL, json=payload, timeout=15)
+        if image_bytes is None:
+            r = requests.post(WEBHOOK_URL, json=payload, timeout=15)
+        else:
+            r = requests.post(
+                WEBHOOK_URL,
+                data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                files={"files[0]": (filename, image_bytes, "image/png")},
+                timeout=30,
+            )
         if r.status_code == 429:
             time.sleep(float(r.json().get("retry_after", 1)) + 0.5)
             continue
@@ -195,12 +205,137 @@ def average_tier(participants, queue_id):
     return score_to_tier(sum(scores) / len(scores))
 
 
+# ---------------------------------------------------------------- 게임 시작 이미지
+# 배경은 투명. 글자는 모두 밝은 카드 안에 있어서 라이트·다크 모드 어디서든 잘 보임
+BG = (0, 0, 0, 0)
+ROW, FRIEND_BG = (242, 243, 245, 255), (226, 230, 255, 255)
+ACCENT, TEXT, SUB = (88, 101, 242, 255), (32, 34, 37, 255), (96, 100, 108, 255)
+BLUE, RED, MID = (45, 125, 230, 255), (225, 70, 70, 255), (138, 143, 152, 255)
+FONT_FILES = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-{w}.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-{w}.ttc",
+]
+_font_cache, _icon_cache = {}, {}
+
+
+def get_font(size, bold=False):
+    """Noto Sans CJK 파일 안에서 한국어(KR) 글꼴을 찾아 쓴다."""
+    key = (size, bold)
+    if key in _font_cache:
+        return _font_cache[key]
+    weight = "Bold" if bold else "Regular"
+    for pattern in FONT_FILES:
+        path = pattern.format(w=weight)
+        if not os.path.exists(path):
+            continue
+        for idx in range(10):
+            try:
+                f = ImageFont.truetype(path, size, index=idx)
+            except OSError:
+                break
+            if "KR" in f.getname()[0]:
+                _font_cache[key] = f
+                return f
+    f = ImageFont.load_default(size)  # 한글 글꼴이 없을 때 (한글은 깨짐)
+    _font_cache[key] = f
+    return f
+
+
+def get_icon(champ_key, ver, size):
+    if champ_key in _icon_cache:
+        return _icon_cache[champ_key]
+    icon = None
+    if champ_key and ver:
+        try:
+            r = requests.get(
+                f"https://ddragon.leagueoflegends.com/cdn/{ver}/img/champion/{champ_key}.png",
+                timeout=10,
+            )
+            r.raise_for_status()
+            icon = Image.open(BytesIO(r.content)).convert("RGB").resize((size, size), Image.LANCZOS)
+        except Exception:
+            icon = None
+    if icon is None:
+        icon = Image.new("RGB", (size, size), (70, 72, 78))
+    _icon_cache[champ_key] = icon
+    return icon
+
+
+def fit_text(draw, text, font, max_width):
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    while text and draw.textlength(text + "…", font=font) > max_width:
+        text = text[:-1]
+    return text + "…"
+
+
+def render_live_image(teams, friends, champs_by_id, ver, title, subtitle):
+    blue, red = teams[100], teams[200]
+    rows = max(len(blue), len(red))
+    W, P, HEAD, LABEL, RH, GAP, VSW, ICON = 920, 4, 74, 36, 72, 8, 70, 56
+    H = P + HEAD + LABEL + rows * (RH + GAP) - GAP + P
+    colw = (W - 2 * P - VSW) // 2
+
+    img = Image.new("RGBA", (W, H), BG)
+    d = ImageDraw.Draw(img)
+    f_title, f_sub = get_font(28, True), get_font(18)
+    f_label, f_name, f_champ, f_vs = get_font(18, True), get_font(20, True), get_font(16), get_font(18, True)
+
+    mask = Image.new("L", (ICON, ICON), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, ICON - 1, ICON - 1), radius=10, fill=255)
+
+    d.rounded_rectangle((P, P, W - P, P + HEAD - 12), radius=12, fill=ROW)
+    mid_y = P + (HEAD - 12) // 2
+    d.text((P + 18, mid_y), title, font=f_title, fill=TEXT, anchor="lm")
+    if subtitle:
+        d.text((W - P - 18, mid_y), subtitle, font=f_sub, fill=SUB, anchor="rm")
+    y = P + HEAD
+    d.text((P + 4, y), "블루팀", font=f_label, fill=BLUE)
+    d.text((W - P - 4, y), "레드팀", font=f_label, fill=RED, anchor="ra")
+    y += LABEL
+
+    def draw_player(p, x, y, side):
+        is_friend = p.get("puuid") in friends
+        d.rounded_rectangle(
+            (x, y, x + colw, y + RH), radius=12,
+            fill=FRIEND_BG if is_friend else ROW,
+            outline=ACCENT if is_friend else None, width=2,
+        )
+        key, champ_ko = champs_by_id.get(p.get("championId"), (None, "?"))
+        icon = get_icon(key, ver, ICON)
+        iy = y + (RH - ICON) // 2
+        text_w = colw - ICON - 36
+        name = fit_text(d, p.get("riotId") or "?", f_name, text_w)
+        if side == "left":
+            img.paste(icon, (x + 8, iy), mask)
+            tx = x + 8 + ICON + 14
+            d.text((tx, y + 10), name, font=f_name, fill=TEXT)
+            d.text((tx, y + 40), champ_ko, font=f_champ, fill=SUB)
+        else:
+            img.paste(icon, (x + colw - 8 - ICON, iy), mask)
+            tx = x + colw - 8 - ICON - 14
+            d.text((tx, y + 10), name, font=f_name, fill=TEXT, anchor="ra")
+            d.text((tx, y + 40), champ_ko, font=f_champ, fill=SUB, anchor="ra")
+
+    for i in range(rows):
+        if i < len(blue):
+            draw_player(blue[i], P, y, "left")
+        if i < len(red):
+            draw_player(red[i], P + colw + VSW, y, "right")
+        d.text((W // 2, y + RH // 2), "VS", font=f_vs, fill=MID, anchor="mm")
+        y += RH + GAP
+
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------- 게임 시작 알림
 def display_name(rid):
     return rid.split("#")[0]
 
 
-def check_live_games(friends, state, champs_by_id):
+def check_live_games(friends, state, champs_by_id, champ_ver=None):
     """친구들이 지금 하고 있는 게임을 찾아, 게임마다 한 번만 시작 알림을 보낸다."""
     announced = set(state["announced"])
     games = {}  # gameId -> 게임 정보
@@ -232,46 +367,41 @@ def check_live_games(friends, state, champs_by_id):
                 names.append(f"**{display_name(rid)}**")
         content = f"{' '.join(names)} 님 {queue} 게임 시작!"
 
-        # 팀별 목록
-        def line(p):
-            champ = champs_by_id.get(p.get("championId"), (None, "?"))[1]
-            name = p.get("riotId") or "?"
-            text = f"{champ} · {name}"
-            return f"**{text}**" if p.get("puuid") in friends else text
-
         teams = {}
         for p in participants:
             teams.setdefault(p.get("teamId"), []).append(p)
 
-        desc_lines = []
+        info_parts = []
         avg = average_tier(participants, queue_id)
         if avg:
-            desc_lines.append(f"평균 티어 : **{avg}**")
+            info_parts.append(f"평균 티어 {avg}")
         length = game.get("gameLength", 0)
         if length and length > 60:
-            desc_lines.append(f"⏱️ 시작한 지 약 {length // 60}분")
+            info_parts.append(f"시작한 지 약 {length // 60}분")
 
-        embed = {"title": f"🎮 {queue}", "color": 0x5865F2}
-        if desc_lines:
-            embed["description"] = "\n".join(desc_lines)
-
-        if set(teams) == {100, 200}:
-            blue, red = teams[100], teams[200]
-            embed["fields"] = [
-                {"name": "🔵 블루팀", "value": "\n".join(line(p) for p in blue), "inline": True},
-                {"name": "​", "value": "\n".join("vs" for _ in blue), "inline": True},
-                {"name": "🔴 레드팀", "value": "\n".join(line(p) for p in red), "inline": True},
-            ]
-        else:
-            # 아레나처럼 팀이 여러 개인 모드는 친구들만 표시
-            embed["fields"] = [{"name": "참가 중", "value": "\n".join(line(p) for p in in_game)}]
-
-        post_webhook({
+        payload = {
             "username": BOT_NAME,
             "content": content,
-            "embeds": [embed],
             "allowed_mentions": {"users": mention_ids},
-        })
+        }
+
+        if set(teams) == {100, 200}:
+            # 5 vs 5 이미지를 그려서 첨부
+            image = render_live_image(teams, friends, champs_by_id, champ_ver,
+                                      queue, " · ".join(info_parts))
+            post_webhook(payload, image_bytes=image, filename="live.png")
+        else:
+            # 아레나처럼 팀이 여러 개인 모드는 친구들만 글자로 표시
+            lines = []
+            for p in in_game:
+                champ = champs_by_id.get(p.get("championId"), (None, "?"))[1]
+                lines.append(f"**{champ} · {p.get('riotId') or '?'}**")
+            embed = {"title": f"🎮 {queue}", "color": 0x5865F2,
+                     "fields": [{"name": "참가 중", "value": "\n".join(lines)}]}
+            if info_parts:
+                embed["description"] = " · ".join(info_parts)
+            payload["embeds"] = [embed]
+            post_webhook(payload)
         state["announced"].insert(0, gid)
         sent += 1
         time.sleep(1)
@@ -339,7 +469,7 @@ def build_result_embed(match, friends, state, champ_ver, champs):
         if queue_id == 1700:
             result = f"🏅 {p.get('placement', '?')}등"
         else:
-            result = "🟢 승리" if win else "⚪ 패배"
+            result = "😆 승리" if win else "🥲 패배"
 
         value = f"{champ_ko} · {k}/{d}/{a} (KDA {kda})\nCS {cs} · 딜량 {dmg:,}"
         if highlights:
@@ -349,6 +479,8 @@ def build_result_embed(match, friends, state, champ_ver, champs):
     desc = f"{fmt_duration(duration)} · {end_kst} 종료"
     if wins_together >= 3 and queue_id != 1700:
         desc = f"🎉 {wins_together}명이 함께 승리!\n" + desc
+    elif not any_win and queue_id != 1700:
+        desc = "🫂 수고했어요! 다음 판은 꼭 이길 거예요\n" + desc
 
     embed = {
         "title": f"{queue} 결과",
@@ -421,7 +553,7 @@ def main():
         time.sleep(1)
 
     # 4) 진행 중인 게임 시작 알림
-    starts_sent = check_live_games(friends, state, champs_by_id)
+    starts_sent = check_live_games(friends, state, champs_by_id, champ_ver)
 
     save_state(state)
     print(f"완료: 플레이어 {len(friends)}명 확인, 시작 알림 {starts_sent}개, 결과 알림 {results_sent}개 전송")
