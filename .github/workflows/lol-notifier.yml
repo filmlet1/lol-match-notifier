@@ -9,6 +9,10 @@ on:
         description: "디스코드 웹후크 테스트 메시지 보내기"
         type: boolean
         default: false
+      export_data:
+        description: "쌓인 경기 데이터(matches.csv) 내려받기"
+        type: boolean
+        default: false
 
 concurrency:
   group: lol-notifier
@@ -56,3 +60,12 @@ jobs:
         with:
           path: state
           key: lol-state-${{ github.run_id }}
+
+      - name: Export match data
+        if: ${{ success() && inputs.export_data }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: match-data
+          path: state/matches.csv
+          retention-days: 7
+          if-no-files-found: warn
