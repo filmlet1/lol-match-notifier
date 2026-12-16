@@ -29,7 +29,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
           curl -sf -H "Content-Type: application/json" \
-            -d '{"username":"전적 알림","content":"✅ 웹후크 연결 테스트 성공! 게임 알림이 이 채널로 올라와요."}' \
+            -d '{"username":"롤 악귀 감시자","content":"✅ 웹후크 연결 테스트 성공! 게임 알림이 이 채널로 올라와요."}' \
             "$DISCORD_WEBHOOK_URL"
 
       - uses: actions/checkout@v4
