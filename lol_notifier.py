@@ -44,7 +44,6 @@ MASTERY_STEP = 5         # 숙련도 레벨이 5, 10, 15 ... 를 넘을 때 축�
 DAY_START_HOUR = 6       # 하루의 기준 시각 (KST). 새벽 게임까지 '어제'로 묶기 위함
 LEADERBOARD_WEBHOOK_URL = os.environ.get("LEADERBOARD_WEBHOOK_URL", "").strip()
 LEADERBOARD_EVERY_MIN = 60     # 리더보드·그래프 갱신 간격 (분)
-LEADERBOARD_QUEUE = "RANKED_SOLO_5x5"  # 정렬·그래프 기준 ("RANKED_FLEX_SR"로 바꾸면 자유 랭크)
 HISTORY_DAYS = 60              # 그래프에 보여 줄 기간 (일)
 DATA_PATH = os.path.join(os.path.dirname(os.environ.get("STATE_PATH", "state/state.json")) or ".",
                          "matches.csv")  # 포트폴리오용 경기 데이터 누적 파일
@@ -225,6 +224,7 @@ ROW, FRIEND_BG = (242, 243, 245, 255), (226, 230, 255, 255)
 ACCENT, TEXT, SUB = (88, 101, 242, 255), (32, 34, 37, 255), (96, 100, 108, 255)
 BLUE, RED, MID = (45, 125, 230, 255), (225, 70, 70, 255), (138, 143, 152, 255)
 FONT_FILES = [
+    os.path.expanduser("~/fonts-cache/NotoSansCJK-{w}.ttc"),  # GitHub Actions 캐시
     "/usr/share/fonts/opentype/noto/NotoSansCJK-{w}.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-{w}.ttc",
 ]
@@ -727,65 +727,89 @@ def entry_score(e):
     return TIERS.index(e["tier"]) * 400 + DIVISION.get(e["rank"], 0) * 100 + min(e.get("lp", 0), 100)
 
 
+LB_QUEUES = ["RANKED_SOLO_5x5", "RANKED_FLEX_SR"]
+LB_ICON = {"RANKED_SOLO_5x5": "🗡️", "RANKED_FLEX_SR": "👥"}
+
+
+def hist_value(point, qi):
+    """기록 한 점에서 큐별 점수. 예전 형식([시각, 솔랭])도 읽음."""
+    return point[1 + qi] if len(point) > 1 + qi else None
+
+
+def score_label(t):
+    if t >= 2800:
+        return "M" if t == 2800 else f"M {t - 2800}LP"
+    return f"{TIER_LETTER[TIERS[t // 400]]}{4 - (t % 400) // 100}"
+
+
+LINE_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+               "#8c564b", "#e377c2", "#17becf", "#bcbd22", "#7f7f7f"]
+
+
+def draw_queue_chart(ax, friends, state, qi, cutoff):
+    scores = []
+    for idx, (puuid, rid) in enumerate(friends.items()):
+        pts = [(datetime.fromisoformat(p[0]), hist_value(p, qi))
+               for p in state["tier_history"].get(puuid, [])
+               if datetime.fromisoformat(p[0]) >= cutoff]
+        pts = [(x, y) for x, y in pts if y is not None]
+        if not pts:
+            continue
+        xs, ys = zip(*pts)
+        scores += ys
+        ax.plot(xs, ys, marker="o", markersize=3, linewidth=2, label=display_name(rid),
+                color=LINE_COLORS[idx % len(LINE_COLORS)])  # 두 그래프에서 같은 사람은 같은 색
+
+    title = f"{QUEUE_TYPE_KO[LB_QUEUES[qi]]} 티어 변화 (최근 {HISTORY_DAYS}일)"
+    ax.set_title(title, loc="left", fontsize=13)
+    if not scores:
+        ax.text(0.5, 0.5, "아직 기록된 티어가 없어요", ha="center", va="center", transform=ax.transAxes)
+        ax.set_yticks([])
+        return
+    lo = max(0, (min(scores) // 100) * 100 - 100)
+    hi = (max(scores) // 100) * 100 + 200
+    step = 100 if hi - lo <= 1600 else 400
+    ticks = list(range(int(lo // step * step), int(hi) + 1, step))
+    ax.set_yticks(ticks)
+    ax.set_yticklabels([score_label(t) for t in ticks])
+    ax.set_ylim(lo, hi)
+    for t in range(0, int(hi) + 1, 400):  # 티어 경계 (마스터 시작 2800 포함)
+        if lo <= t <= hi:
+            ax.axhline(t, color="#999999", linewidth=0.8, alpha=0.6)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False)
+
+
 def render_tier_chart(friends, state):
     import matplotlib
     matplotlib.use("Agg")
+    import matplotlib.dates as mdates
     import matplotlib.pyplot as plt
     from matplotlib import font_manager
 
-    for path in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                 "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"):
+    for path in [p.format(w="Regular") for p in FONT_FILES]:
         if os.path.exists(path):
             font_manager.fontManager.addfont(path)
             plt.rcParams["font.family"] = "Noto Sans CJK KR"
             break
 
-    fig, ax = plt.subplots(figsize=(10, 5.2), dpi=110)
+    fig, axes = plt.subplots(2, 1, figsize=(10, 9), dpi=110)
     cutoff = datetime.now(KST) - timedelta(days=HISTORY_DAYS)
-    all_scores = []
-    for puuid, rid in friends.items():
-        pts = [(datetime.fromisoformat(t), s) for t, s in state["tier_history"].get(puuid, [])
-               if s is not None and datetime.fromisoformat(t) >= cutoff]
-        if not pts:
-            continue
-        xs, ys = zip(*pts)
-        all_scores += ys
-        ax.plot(xs, ys, marker="o", markersize=3, linewidth=2, label=display_name(rid))
-
-    if all_scores:
-        lo = max(0, (min(all_scores) // 100) * 100 - 100)
-        hi = (max(all_scores) // 100) * 100 + 200
-        ticks = list(range(int(lo), int(hi) + 1, 100))
-        labels = [("M+" if t >= 2800 else f"{TIER_LETTER[TIERS[t // 400]]}{4 - (t % 400) // 100}")
-                  for t in ticks]
-        ax.set_yticks(ticks)
-        ax.set_yticklabels(labels)
-        ax.set_ylim(lo, hi)
-        for t in ticks:
-            if t % 400 == 0:
-                ax.axhline(t, color="#999999", linewidth=0.8, alpha=0.6)
-        ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False)
-    else:
-        ax.text(0.5, 0.5, "아직 기록된 티어가 없어요", ha="center", va="center", transform=ax.transAxes)
-
-    queue = QUEUE_TYPE_KO.get(LEADERBOARD_QUEUE, "")
-    ax.set_title(f"{queue} 티어 변화 (최근 {HISTORY_DAYS}일)", loc="left", fontsize=13)
-    ax.grid(axis="y", alpha=0.25)
-    ax.spines[["top", "right"]].set_visible(False)
-    import matplotlib.dates as mdates
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=KST))
-    fig.autofmt_xdate()
-    fig.tight_layout()
+    for qi, ax in enumerate(axes):
+        draw_queue_chart(ax, friends, state, qi, cutoff)
+        ax.grid(axis="y", alpha=0.25)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=KST))
+    fig.tight_layout(h_pad=2.5)
     buf = BytesIO()
     fig.savefig(buf, format="png", facecolor="white")
     plt.close(fig)
     return buf.getvalue()
 
 
-def leaderboard_text(friends, state):
+def leaderboard_lines(friends, state, qtype):
     rows = []
     for puuid, rid in friends.items():
-        e = state["rank"].get(puuid, {}).get(LEADERBOARD_QUEUE)
+        e = state["rank"].get(puuid, {}).get(qtype)
         rows.append((entry_score(e), rid, e))
     rows.sort(key=lambda r: (r[0] is None, -(r[0] or 0)))
     lines = []
@@ -796,7 +820,7 @@ def leaderboard_text(friends, state):
         games = e["wins"] + e["losses"]
         rate = f" · {e['wins'] / games * 100:.0f}% ({e['wins']}승 {e['losses']}패)" if games else ""
         lines.append(f"{i}. **{display_name(rid)}** · {tier_text(e['tier'], e['rank'])} · {e['lp']}LP{rate}")
-    return "\n".join(lines)
+    return lines
 
 
 def update_leaderboard(friends, state):
@@ -808,23 +832,27 @@ def update_leaderboard(friends, state):
         return 0
     state["lb_last"] = now.isoformat(timespec="seconds")
 
-    # 티어 기록 쌓기 (점수가 바뀌었거나 하루 이상 지났을 때만 점 추가)
+    # 티어 기록 쌓기: [시각, 솔랭 점수, 자랭 점수]. 바뀌었거나 하루 지났을 때만 점 추가
     cutoff = now - timedelta(days=HISTORY_DAYS + 30)
     for puuid in friends:
-        score = entry_score(state["rank"].get(puuid, {}).get(LEADERBOARD_QUEUE))
+        cur = [entry_score(state["rank"].get(puuid, {}).get(q)) for q in LB_QUEUES]
         hist = state["tier_history"].setdefault(puuid, [])
-        if (not hist or hist[-1][1] != score
-                or now - datetime.fromisoformat(hist[-1][0]) >= timedelta(days=1)):
-            hist.append([now.isoformat(timespec="seconds"), score])
+        prev = [hist_value(hist[-1], i) for i in range(len(LB_QUEUES))] if hist else None
+        if (prev != cur or now - datetime.fromisoformat(hist[-1][0]) >= timedelta(days=1)):
+            hist.append([now.isoformat(timespec="seconds")] + cur)
         state["tier_history"][puuid] = [h for h in hist if datetime.fromisoformat(h[0]) >= cutoff]
 
+    desc = []
+    for q in LB_QUEUES:
+        desc.append(f"**{LB_ICON[q]} {QUEUE_TYPE_KO[q]}**")
+        desc += leaderboard_lines(friends, state, q)
+        desc.append("")
     chart = render_tier_chart(friends, state)
-    queue = QUEUE_TYPE_KO.get(LEADERBOARD_QUEUE, "")
     payload = {
         "username": BOT_NAME,
         "embeds": [{
-            "title": f"🏆 {queue} 티어 현황",
-            "description": leaderboard_text(friends, state),
+            "title": "🏆 롤 티어 현황",
+            "description": "\n".join(desc).strip(),
             "color": 0xE67E22,
             "image": {"url": "attachment://tier.png"},
             "footer": {"text": f"{now.strftime('%m/%d %H:%M')} 갱신 · {LEADERBOARD_EVERY_MIN}분마다 자동 갱신"},
@@ -837,11 +865,10 @@ def update_leaderboard(friends, state):
     msg_id = state.get("lb_message_id")
     if msg_id:
         r = requests.patch(f"{LEADERBOARD_WEBHOOK_URL}/messages/{msg_id}", data=data, files=files, timeout=30)
-        if r.status_code == 404:  # 누가 메시지를 지웠으면 새로 올림
-            msg_id = None
-        else:
+        if r.status_code != 404:
             r.raise_for_status()
             return 1
+    # 처음이거나, 누가 메시지를 지웠으면 새로 올림
     r = requests.post(LEADERBOARD_WEBHOOK_URL, params={"wait": "true"}, data=data, files=files, timeout=30)
     r.raise_for_status()
     state["lb_message_id"] = r.json()["id"]
