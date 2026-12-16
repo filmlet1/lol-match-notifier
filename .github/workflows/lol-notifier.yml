@@ -2,8 +2,13 @@ name: LoL match notifier
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # 10분마다 (GitHub 사정에 따라 몇 분 늦을 수 있음)
+    - cron: "*/5 * * * *"   # 5분마다 (GitHub 사정에 따라 늦을 수 있음)
   workflow_dispatch:          # Actions 탭에서 수동 실행 가능
+    inputs:
+      test_webhook:
+        description: "디스코드 웹후크 테스트 메시지 보내기"
+        type: boolean
+        default: false
 
 concurrency:
   group: lol-notifier
@@ -14,6 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Webhook test
+        if: ${{ inputs.test_webhook }}
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          curl -sf -H "Content-Type: application/json" \
+            -d '{"username":"전적 알림","content":"✅ 웹후크 연결 테스트 성공! 게임 알림이 이 채널로 올라와요."}' \
+            "$DISCORD_WEBHOOK_URL"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
