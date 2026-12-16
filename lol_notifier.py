@@ -35,6 +35,8 @@ KST = timezone(timedelta(hours=9))
 MATCHES_PER_CHECK = 10   # 실행마다 플레이어별로 확인할 최근 경기 수
 SEEN_KEEP = 30           # 플레이어별로 기억해 둘 경기 ID 수
 ANNOUNCED_KEEP = 50      # 시작 알림을 보낸 게임 ID를 기억해 둘 개수
+LIVE_STYLE = "text"      # 게임 시작 알림 모양: "text"(2칸 글자) 또는 "image"(5vs5 그림)
+NAME_MAX = 8             # text 모양에서 닉네임 최대 글자 수 (넘으면 … 처리, 줄바꿈 방지)
 STREAK_ALERT = 3         # 몇 연승부터 알릴지
 BEST_KILLS_MIN = 10      # 최고 킬 경신 알림의 최소 킬 수
 
@@ -62,6 +64,8 @@ APEX_TIERS = {"MASTER", "GRANDMASTER", "CHALLENGER"}
 
 def parse_players(raw):
     players, discord_ids = [], {}
+    # 쉼표, 줄바꿈, 전각 쉼표로 구분해도 되고, 전각 ＃도 # 로 인식
+    raw = raw.replace("＃", "#").replace("，", ",").replace("\n", ",").replace(";", ",")
     for item in raw.split(","):
         item = item.strip()
         if not item:
@@ -385,7 +389,29 @@ def check_live_games(friends, state, champs_by_id, champ_ver=None):
             "allowed_mentions": {"users": mention_ids},
         }
 
-        if set(teams) == {100, 200}:
+        if set(teams) == {100, 200} and LIVE_STYLE == "text":
+            # 블루팀/레드팀 2칸. 줄을 짧게 유지해서 위아래가 맞도록 함
+            def short_line(p):
+                champ = champs_by_id.get(p.get("championId"), (None, "?"))[1]
+                name = (p.get("riotId") or "?").split("#")[0]
+                if len(name) > NAME_MAX:
+                    name = name[:NAME_MAX] + "…"
+                text = f"{champ} · {name}"
+                return f"**{text}**" if p.get("puuid") in friends else text
+
+            embed = {
+                "title": f"🎮 {queue}",
+                "color": 0x5865F2,
+                "fields": [
+                    {"name": "🔵 블루팀", "value": "\n".join(short_line(p) for p in teams[100]), "inline": True},
+                    {"name": "🔴 레드팀", "value": "\n".join(short_line(p) for p in teams[200]), "inline": True},
+                ],
+            }
+            if info_parts:
+                embed["description"] = " · ".join(info_parts)
+            payload["embeds"] = [embed]
+            post_webhook(payload)
+        elif set(teams) == {100, 200}:
             # 5 vs 5 이미지를 그려서 첨부
             image = render_live_image(teams, friends, champs_by_id, champ_ver,
                                       queue, " · ".join(info_parts))
@@ -497,6 +523,9 @@ def build_result_embed(match, friends, state, champ_ver, champs):
 def main():
     state = load_state()
     champ_ver, champs_by_name, champs_by_id = load_champions()
+    print(f"RIOT_PLAYERS에서 읽은 플레이어: {len(PLAYERS)}명")
+    if not PLAYERS:
+        print("[경고] RIOT_PLAYERS 시크릿이 비어 있거나 이름이 다름 (Settings → Secrets 확인)")
 
     # 1) Riot ID -> PUUID (처음 한 번만 조회)
     for i, rid in enumerate(PLAYERS):
