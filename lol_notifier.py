@@ -1,12 +1,15 @@
 """
-친구들 롤 경기 결과를 디스코드 웹후크로 알려 주는 스크립트.
+친구들 롤 게임 시작·결과를 디스코드 웹후크로 알려 주는 스크립트.
+- 게임 시작 알림: 친구 여러 명이 같은 판이면 메시지 1개만 전송
+- 게임 결과 알림: 같은 판이면 한 메시지로 묶어서 전송
 - 알림은 중립 또는 축하 위주 (Riot 정책: 망신 주기·순위 매기기 금지)
 - GitHub Actions에서 주기적으로 실행되며, 상태는 state/state.json 에 저장
 
 필요한 환경변수
   RIOT_API_KEY         Riot 개인용 API 키
   DISCORD_WEBHOOK_URL  디스코드 웹후크 URL
-  RIOT_PLAYERS         "닉네임#태그,닉네임#태그,..." (쉼표로 구분)
+  RIOT_PLAYERS         "닉네임#태그=디스코드ID,닉네임#태그=디스코드ID,..."
+                       (=디스코드ID 는 생략 가능. 생략하면 멘션 대신 닉네임 표시)
 """
 
 import json
@@ -20,21 +23,22 @@ import requests
 
 API_KEY = os.environ["RIOT_API_KEY"].strip()
 WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"].strip()
-PLAYERS = [p.strip() for p in os.environ["RIOT_PLAYERS"].split(",") if p.strip()]
 STATE_PATH = os.environ.get("STATE_PATH", "state/state.json")
 
-RIOT_HOST = "https://asia.api.riotgames.com"  # KR 서버의 Account-V1, Match-V5 라우팅
+ASIA_HOST = "https://asia.api.riotgames.com"  # Account-V1, Match-V5
+KR_HOST = "https://kr.api.riotgames.com"      # Spectator-V5, League-V4
 BOT_NAME = "전적 알림"
 KST = timezone(timedelta(hours=9))
 
 MATCHES_PER_CHECK = 10   # 실행마다 플레이어별로 확인할 최근 경기 수
 SEEN_KEEP = 30           # 플레이어별로 기억해 둘 경기 ID 수
+ANNOUNCED_KEEP = 50      # 시작 알림을 보낸 게임 ID를 기억해 둘 개수
 STREAK_ALERT = 3         # 몇 연승부터 알릴지
 BEST_KILLS_MIN = 10      # 최고 킬 경신 알림의 최소 킬 수
 
 QUEUE_NAMES = {
-    420: "솔로랭크",
-    440: "자유랭크",
+    420: "개인/2인 랭크",
+    440: "자유 랭크",
     400: "일반(드래프트)",
     430: "일반(블라인드)",
     490: "빠른 대전",
@@ -45,6 +49,30 @@ QUEUE_NAMES = {
     0: "사용자 설정 게임",
 }
 NO_STREAK_QUEUES = {0, 1700}  # 연승 계산에서 뺄 큐 (사용자 설정, 아레나)
+RANKED_QUEUE_TYPE = {420: "RANKED_SOLO_5x5", 440: "RANKED_FLEX_SR"}  # 평균 티어 계산용
+
+TIERS = ["IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD", "DIAMOND"]
+TIER_LETTER = {"IRON": "I", "BRONZE": "B", "SILVER": "S", "GOLD": "G",
+               "PLATINUM": "P", "EMERALD": "E", "DIAMOND": "D"}
+DIVISION = {"IV": 0, "III": 1, "II": 2, "I": 3}
+APEX_TIERS = {"MASTER", "GRANDMASTER", "CHALLENGER"}
+
+
+def parse_players(raw):
+    players, discord_ids = [], {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        rid, _, did = item.partition("=")
+        rid, did = rid.strip(), did.strip()
+        players.append(rid)
+        if did.isdigit():
+            discord_ids[rid] = did
+    return players, discord_ids
+
+
+PLAYERS, DISCORD_IDS = parse_players(os.environ["RIOT_PLAYERS"])
 
 session = requests.Session()
 session.headers["X-Riot-Token"] = API_KEY
@@ -59,6 +87,7 @@ def load_state():
         state = {}
     for key in ("puuids", "seen", "streak", "best_kills"):
         state.setdefault(key, {})
+    state.setdefault("announced", [])
     return state
 
 
@@ -89,10 +118,10 @@ def alert_key_problem(status):
 
 
 # ---------------------------------------------------------------- Riot API
-def riot_get(path, params=None):
+def riot_get(path, params=None, host=ASIA_HOST):
     """성공하면 JSON, 404면 None. 키 문제(401/403)면 알림 후 종료."""
     for attempt in range(5):
-        r = session.get(RIOT_HOST + path, params=params, timeout=15)
+        r = session.get(host + path, params=params, timeout=15)
         if r.status_code == 200:
             return r.json()
         if r.status_code == 404:
@@ -111,7 +140,8 @@ def riot_get(path, params=None):
 
 
 def load_champions():
-    """Data Dragon에서 한국어 챔피언 이름과 아이콘 버전을 가져온다."""
+    """Data Dragon에서 한국어 챔피언 이름을 가져온다.
+    반환: (버전, 영문ID 소문자 -> (ID, 이름), 숫자키 -> (ID, 이름))"""
     try:
         ver = requests.get(
             "https://ddragon.leagueoflegends.com/api/versions.json", timeout=10
@@ -120,18 +150,142 @@ def load_champions():
             f"https://ddragon.leagueoflegends.com/cdn/{ver}/data/ko_KR/champion.json",
             timeout=10,
         ).json()["data"]
-        champs = {key.lower(): (key, info["name"]) for key, info in data.items()}
-        return ver, champs
+        by_name = {key.lower(): (key, info["name"]) for key, info in data.items()}
+        by_id = {int(info["key"]): (key, info["name"]) for key, info in data.items()}
+        return ver, by_name, by_id
     except Exception:
-        return None, {}
+        return None, {}, {}
 
 
-# ---------------------------------------------------------------- 메시지 만들기
+# ---------------------------------------------------------------- 티어
+def rank_score(puuid, queue_type):
+    """티어를 숫자로 (아이언4 0점 ~ 다이아1 2799점, 마스터 이상 2800+LP)."""
+    entries = riot_get(f"/lol/league/v4/entries/by-puuid/{puuid}", host=KR_HOST) or []
+    for e in entries:
+        if e.get("queueType") != queue_type:
+            continue
+        tier, lp = e.get("tier"), min(e.get("leaguePoints", 0), 100)
+        if tier in APEX_TIERS:
+            return 2800 + e.get("leaguePoints", 0)
+        if tier in TIERS:
+            return TIERS.index(tier) * 400 + DIVISION.get(e.get("rank"), 0) * 100 + lp
+    return None
+
+
+def score_to_tier(score):
+    if score >= 2800:
+        return "마스터+"
+    tier = TIERS[int(score // 400)]
+    division = 4 - int((score % 400) // 100)
+    return f"{TIER_LETTER[tier]}{division}"
+
+
+def average_tier(participants, queue_id):
+    queue_type = RANKED_QUEUE_TYPE.get(queue_id)
+    if not queue_type:
+        return None
+    scores = []
+    for p in participants:
+        if p.get("puuid"):
+            s = rank_score(p["puuid"], queue_type)
+            if s is not None:
+                scores.append(s)
+    if not scores:
+        return None
+    return score_to_tier(sum(scores) / len(scores))
+
+
+# ---------------------------------------------------------------- 게임 시작 알림
+def display_name(rid):
+    return rid.split("#")[0]
+
+
+def check_live_games(friends, state, champs_by_id):
+    """친구들이 지금 하고 있는 게임을 찾아, 게임마다 한 번만 시작 알림을 보낸다."""
+    announced = set(state["announced"])
+    games = {}  # gameId -> 게임 정보
+
+    for puuid in friends:
+        game = riot_get(f"/lol/spectator/v5/active-games/by-summoner/{puuid}", host=KR_HOST)
+        if not game:
+            continue
+        gid = str(game["gameId"])
+        if gid in announced:
+            continue
+        games[gid] = game  # 친구 여러 명이 같은 판이면 같은 gameId라 하나로 합쳐짐
+
+    sent = 0
+    for gid, game in games.items():
+        queue_id = game.get("gameQueueConfigId", 0)
+        queue = QUEUE_NAMES.get(queue_id, "기타 모드")
+        participants = game.get("participants", [])
+        in_game = [p for p in participants if p.get("puuid") in friends]
+
+        # 멘션 문구
+        mention_ids, names = [], []
+        for p in in_game:
+            rid = friends[p["puuid"]]
+            if rid in DISCORD_IDS:
+                mention_ids.append(DISCORD_IDS[rid])
+                names.append(f"<@{DISCORD_IDS[rid]}>")
+            else:
+                names.append(f"**{display_name(rid)}**")
+        content = f"{' '.join(names)} 님 {queue} 게임 시작!"
+
+        # 팀별 목록
+        def line(p):
+            champ = champs_by_id.get(p.get("championId"), (None, "?"))[1]
+            name = p.get("riotId") or "?"
+            text = f"{champ} · {name}"
+            return f"**{text}**" if p.get("puuid") in friends else text
+
+        teams = {}
+        for p in participants:
+            teams.setdefault(p.get("teamId"), []).append(p)
+
+        desc_lines = []
+        avg = average_tier(participants, queue_id)
+        if avg:
+            desc_lines.append(f"평균 티어 : **{avg}**")
+        length = game.get("gameLength", 0)
+        if length and length > 60:
+            desc_lines.append(f"⏱️ 시작한 지 약 {length // 60}분")
+
+        embed = {"title": f"🎮 {queue}", "color": 0x5865F2}
+        if desc_lines:
+            embed["description"] = "\n".join(desc_lines)
+
+        if set(teams) == {100, 200}:
+            blue, red = teams[100], teams[200]
+            embed["fields"] = [
+                {"name": "🔵 블루팀", "value": "\n".join(line(p) for p in blue), "inline": True},
+                {"name": "​", "value": "\n".join("vs" for _ in blue), "inline": True},
+                {"name": "🔴 레드팀", "value": "\n".join(line(p) for p in red), "inline": True},
+            ]
+        else:
+            # 아레나처럼 팀이 여러 개인 모드는 친구들만 표시
+            embed["fields"] = [{"name": "참가 중", "value": "\n".join(line(p) for p in in_game)}]
+
+        post_webhook({
+            "username": BOT_NAME,
+            "content": content,
+            "embeds": [embed],
+            "allowed_mentions": {"users": mention_ids},
+        })
+        state["announced"].insert(0, gid)
+        sent += 1
+        time.sleep(1)
+
+    state["announced"] = state["announced"][:ANNOUNCED_KEEP]
+    return sent
+
+
+# ---------------------------------------------------------------- 게임 결과 알림
 def fmt_duration(seconds):
     return f"{seconds // 60}분 {seconds % 60:02d}초"
 
 
-def build_embed(match, friends, state, champ_ver, champs):
+def build_result_embed(match, friends, state, champ_ver, champs):
     info = match["info"]
     queue_id = info.get("queueId", -1)
     queue = QUEUE_NAMES.get(queue_id, "기타 모드")
@@ -190,14 +344,14 @@ def build_embed(match, friends, state, champ_ver, champs):
         value = f"{champ_ko} · {k}/{d}/{a} (KDA {kda})\nCS {cs} · 딜량 {dmg:,}"
         if highlights:
             value += "\n" + " ".join(highlights)
-        fields.append({"name": f"{result} · {rid.split('#')[0]}", "value": value, "inline": False})
+        fields.append({"name": f"{result} · {display_name(rid)}", "value": value, "inline": False})
 
     desc = f"{fmt_duration(duration)} · {end_kst} 종료"
     if wins_together >= 3 and queue_id != 1700:
         desc = f"🎉 {wins_together}명이 함께 승리!\n" + desc
 
     embed = {
-        "title": queue,
+        "title": f"{queue} 결과",
         "description": desc,
         "color": 0x2ECC71 if any_win else 0x95A5A6,
         "fields": fields[:25],
@@ -210,7 +364,7 @@ def build_embed(match, friends, state, champ_ver, champs):
 # ---------------------------------------------------------------- 메인
 def main():
     state = load_state()
-    champ_ver, champs = load_champions()
+    champ_ver, champs_by_name, champs_by_id = load_champions()
 
     # 1) Riot ID -> PUUID (처음 한 번만 조회)
     for i, rid in enumerate(PLAYERS):
@@ -228,7 +382,7 @@ def main():
 
     friends = {state["puuids"][rid]: rid for rid in PLAYERS if rid in state["puuids"]}
 
-    # 2) 새 경기 찾기
+    # 2) 끝난 경기 찾기
     new_ids = set()
     for puuid in friends:
         ids = riot_get(
@@ -243,7 +397,7 @@ def main():
         new_ids.update(m for m in ids if m not in seen)
         state["seen"][puuid] = (ids + [m for m in seen if m not in ids])[:SEEN_KEEP]
 
-    # 3) 경기별로 한 번씩만 상세 조회 후, 오래된 경기부터 전송
+    # 3) 경기별로 한 번씩만 상세 조회 후, 오래된 경기부터 결과 전송
     matches = []
     for mid in new_ids:
         m = riot_get(f"/lol/match/v5/matches/{mid}")
@@ -251,7 +405,7 @@ def main():
             matches.append(m)
     matches.sort(key=lambda m: m["info"].get("gameEndTimestamp") or m["info"].get("gameCreation", 0))
 
-    sent = 0
+    results_sent = 0
     for m in matches:
         info = m["info"]
         # 다시하기(조기 항복) 경기는 알리지 않음
@@ -261,13 +415,16 @@ def main():
             continue
         if not any(p["puuid"] in friends for p in info["participants"]):
             continue
-        embed = build_embed(m, friends, state, champ_ver, champs)
+        embed = build_result_embed(m, friends, state, champ_ver, champs_by_name)
         post_webhook({"username": BOT_NAME, "embeds": [embed]})
-        sent += 1
+        results_sent += 1
         time.sleep(1)
 
+    # 4) 진행 중인 게임 시작 알림
+    starts_sent = check_live_games(friends, state, champs_by_id)
+
     save_state(state)
-    print(f"완료: 플레이어 {len(friends)}명 확인, 새 경기 {len(matches)}개, 알림 {sent}개 전송")
+    print(f"완료: 플레이어 {len(friends)}명 확인, 시작 알림 {starts_sent}개, 결과 알림 {results_sent}개 전송")
 
 
 if __name__ == "__main__":
