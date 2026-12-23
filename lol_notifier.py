@@ -1105,6 +1105,92 @@ def update_leaderboard(friends, state, force=False):
     return 1
 
 
+# ---------------------------------------------------------------- 전적 분석 (Run workflow에서 고를 때만 전송)
+def analyze(friends):
+    """쌓인 전체 기록 요약: 이긴 판과 진 판 비교 + 친구별 기록."""
+    games = [r for r in read_csv(DATA_PATH) if r["puuid"] in friends and r["queue_id"] != "0"]
+    metrics = [r for r in read_csv(METRICS_PATH) if r["puuid"] in friends and r["position"]]
+
+    def average(rows, field):
+        nums = [float(r[field]) for r in rows if r[field] != ""]
+        return sum(nums) / len(nums) if nums else 0
+
+    def win_rate(rows):
+        return average(rows, "win")
+
+    won, lost = ([r for r in metrics if r["win"] == w] for w in "10")
+    gold = [r for r in metrics if r["gold_diff15"] != ""]
+    ahead = [r for r in gold if float(r["gold_diff15"]) > 0]
+    behind = [r for r in gold if float(r["gold_diff15"]) < 0]
+    compare = [  # (제목, 표시 형식, [(이름, 값), (이름, 값)])
+        ("용·바론·전령 처치 관여 (한 판 평균)", "{:.1f}회",
+         [("이긴 판", average(won, "objectives")), ("진 판", average(lost, "objectives"))]),
+        ("15분에 같은 포지션 상대와 골드를 비교한 승률", "{:.0%}", [("앞선 판", win_rate(ahead)), ("뒤처진 판", win_rate(behind))]),
+        ("우리 팀 딜 중 내 비중", "{:.0%}", [("이긴 판", average(won, "dmg_share")), ("진 판", average(lost, "dmg_share"))]),
+    ]
+    people = []
+    for puuid, rid in friends.items():
+        rows = [r for r in games if r["puuid"] == puuid]
+        if not rows:
+            continue
+        champs = {}
+        for r in rows:
+            champs.setdefault(r["champion"], []).append(r)
+        most = max(champs, key=lambda c: len(champs[c]))
+        good = [c for c in champs if len(champs[c]) >= 3 and win_rate(champs[c]) >= 0.5]
+        best = max(good, key=lambda c: (win_rate(champs[c]), len(champs[c])), default=None)
+        people.append((display_name(rid), len(rows), sum(r["win"] == "1" for r in rows),
+                       f"{most} {len(champs[most])}판" if len(champs[most]) > 1 else "여러 챔피언",
+                       f"{best} {win_rate(champs[best]):.0%} ({len(champs[best])}판)" if best else "-"))
+    people.sort(key=lambda p: -p[1])
+    days = sorted(r["game_end_kst"][:10] for r in games)
+    period = f"{days[0][5:].replace('-', '/')}~{days[-1][5:].replace('-', '/')}" if days else ""
+    return {"period": period, "matches": len({r["match_id"] for r in games}),
+            "metric_matches": len({r["match_id"] for r in metrics}), "compare": compare, "people": people}
+
+
+def render_analysis(a):
+    block_h, row_h = 132, 66
+    people_top = 190 + block_h * len(a["compare"]) + 20
+    img, d = new_card(people_top + 98 + row_h * len(a["people"]) + 20, "우리들의 롤 분석",
+                      f"{a['period']} · {a['matches']}판 (비교는 협곡 {a['metric_matches']}판) · 판 수가 적어 재미로만 봐 주세요")
+    right = CARD_W - CARD_PAD
+    d.text((CARD_PAD, 132), "이긴 판은 뭐가 달랐을까?", font=get_font(30, True), fill=CARD_TEXT)
+    y = 190
+    for title, fmt, pair in a["compare"]:
+        d.text((CARD_PAD, y), title, font=get_font(23), fill=CARD_SUB)
+        biggest = max(v for _, v in pair) or 1
+        for i, (label, value) in enumerate(pair):
+            by = y + 36 + i * 40
+            d.text((CARD_PAD, by + 15), label, font=get_font(24), fill=CARD_TEXT, anchor="lm")
+            x = CARD_PAD + 130
+            end = x + max(8, int((right - x - 110) * value / biggest))
+            d.rounded_rectangle((x, by + 2, end, by + 28), radius=4, fill=QUEUE_COLORS[0] if i == 0 else "#6b6b6b")
+            d.text((end + 12, by + 15), fmt.format(value), font=get_font(25, True), fill=CARD_TEXT, anchor="lm")
+        y += block_h
+    y = people_top
+    d.text((CARD_PAD, y), "친구별 기록", font=get_font(30, True), fill=CARD_TEXT)
+    cols = [CARD_PAD + 16, CARD_PAD + 230, CARD_PAD + 400, CARD_PAD + 650]
+    for x, text in zip(cols[1:], ["전적", "많이 한 챔피언", "잘 맞는 챔피언 (3판 이상)"]):
+        d.text((x, y + 54), text, font=get_font(21), fill=CARD_SUB)
+    y += 90
+    for name, games, wins, most, best in a["people"]:
+        d.rounded_rectangle((CARD_PAD, y, right, y + row_h - 6), radius=10, fill=CARD_ROW)
+        for x, text, bold, width in zip(cols, [name, f"{games}판 {wins}승", most, best], [True, False, False, True],
+                                        [200, 160, 240, 280]):
+            font = get_font(25, bold)
+            d.text((x, y + (row_h - 6) // 2), fit_text(d, text, font, width), font=font, fill=CARD_TEXT, anchor="lm")
+        y += row_h
+    return png_bytes(img)
+
+
+def send_analysis(friends):
+    a = analyze(friends)
+    if a["people"]:
+        post_webhook({"username": BOT_NAME, "content": "📊 **지금까지 쌓인 전적을 분석해 봤어요!**"},
+                     image_bytes=render_analysis(a), filename="analysis.png")
+
+
 # ---------------------------------------------------------------- 게임 결과 알림
 def fmt_duration(seconds):
     return f"{seconds // 60}분 {seconds % 60:02d}초"
@@ -1280,6 +1366,9 @@ def main():
 
     # 8) 티어·지표 화면 (별도 채널, 메시지 3개를 계속 수정)
     run_safely("티어 화면", update_leaderboard, friends, state, caught_up)
+
+    if os.environ.get("POST_ANALYSIS") == "true":
+        run_safely("전적 분석", send_analysis, friends)
 
     save_state(state)
     print(f"완료: 플레이어 {len(friends)}명 확인, 시작 알림 {starts_sent}개, 결과 알림 {results_sent}개, "

@@ -13,6 +13,10 @@ on:
         description: "쌓인 경기 데이터(CSV) 내려받기"
         type: boolean
         default: false
+      post_analysis:
+        description: "전적 채널에 분석 그림 올리기"
+        type: boolean
+        default: false
 
 concurrency:
   group: lol-notifier
@@ -76,6 +80,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           RIOT_PLAYERS: ${{ secrets.RIOT_PLAYERS }}
           LEADERBOARD_WEBHOOK_URL: ${{ secrets.LEADERBOARD_WEBHOOK_URL }}
+          POST_ANALYSIS: ${{ inputs.post_analysis }}
         run: python lol_notifier.py
 
       - name: Save state

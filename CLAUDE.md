@@ -131,6 +131,7 @@ cron-job.org (5분마다)
 ### 워크플로 수동 실행 옵션 (Run workflow 창)
 
 - `test_webhook`: 디스코드에 연결 테스트 메시지 전송
+- `post_analysis`: 쌓인 전적을 분석한 그림을 전적 채널에 한 번 올림 (`send_analysis`)
 - `export_data`: `state/`의 CSV 2개(`matches.csv`, `metrics.csv`)를 Artifacts(`match-data`, 7일 보관)로 내려받기 (엑셀 한글 깨짐 방지를 위해 utf-8-sig)
 
 ---

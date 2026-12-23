@@ -63,6 +63,11 @@ def test_collect_and_board():
     stats = bot.position_stats(friends)
     assert set(stats) == {"JUNGLE", "MIDDLE"} and stats["JUNGLE"][0][1] == 25
 
+    a = bot.analyze(friends)
+    assert a["matches"] == 26 and a["metric_matches"] == 25
+    assert a["compare"][0][2] == [("이긴 판", 3.0), ("진 판", 3.0)]
+    assert a["people"][0][:3] == ("친구", 26, 26) and bot.render_analysis(a)
+
     # 예전 형식 메시지(board/solo/flex)는 지우고 새로 올린 뒤, 그다음부터는 수정만 한다
     sent = []
     bot.lb_send = lambda method, msg_id=None, image=None, alt="": sent.append((method, msg_id)) or msg_id or "new"
