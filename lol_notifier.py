@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from urllib.parse import quote
@@ -50,6 +51,7 @@ DATA_PATH = os.path.join(os.path.dirname(os.environ.get("STATE_PATH", "state/sta
 QUEUE_NAMES = {
     420: "개인/2인 랭크",
     440: "자유 랭크",
+    710: "5인 랭크",
     400: "일반(드래프트)",
     430: "일반(블라인드)",
     490: "빠른 대전",
@@ -61,7 +63,8 @@ QUEUE_NAMES = {
     0: "사용자 설정 게임",
 }
 NO_STREAK_QUEUES = {0, 1700}  # 연승 계산에서 뺄 큐 (사용자 설정, 아레나)
-RANKED_QUEUE_TYPE = {420: "RANKED_SOLO_5x5", 440: "RANKED_FLEX_SR"}  # 평균 티어 계산용
+RANKED_QUEUE_TYPE = {420: "RANKED_SOLO_5x5", 440: "RANKED_FLEX_SR",
+                     710: "RANKED_PREMADE_5x5"}  # 평균 티어 계산용
 
 TIERS = ["IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD", "DIAMOND"]
 TIER_LETTER = {"IRON": "I", "BRONZE": "B", "SILVER": "S", "GOLD": "G",
@@ -487,7 +490,8 @@ TIER_KO = {"IRON": "아이언", "BRONZE": "브론즈", "SILVER": "실버", "GOLD
            "MASTER": "마스터", "GRANDMASTER": "그랜드마스터", "CHALLENGER": "챌린저"}
 TIER_ORDER = TIERS + ["MASTER", "GRANDMASTER", "CHALLENGER"]
 DIV_NUM = {"IV": 4, "III": 3, "II": 2, "I": 1}
-QUEUE_TYPE_KO = {"RANKED_SOLO_5x5": "개인/2인 랭크", "RANKED_FLEX_SR": "자유 랭크"}
+QUEUE_TYPE_KO = {"RANKED_SOLO_5x5": "개인/2인 랭크", "RANKED_FLEX_SR": "자유 랭크",
+                 "RANKED_PREMADE_5x5": "5인 랭크"}
 
 
 def tier_value(tier, rank):
@@ -507,6 +511,8 @@ def tier_text(tier, rank):
 def check_promotions(friends, state):
     """티어가 오르거나 배치를 마치면 축하 메시지. 강등은 알리지 않음."""
     sent = 0
+    # 새로 지원하는 큐는 첫 실행에서 기준만 저장 (이미 배치를 마친 사람에게 축하가 가지 않게)
+    known = state.get("rank_queues", ["RANKED_SOLO_5x5", "RANKED_FLEX_SR"])
     for puuid, rid in friends.items():
         entries = riot_get(f"/lol/league/v4/entries/by-puuid/{puuid}", host=KR_HOST)
         if entries is None:
@@ -522,6 +528,8 @@ def check_promotions(friends, state):
             continue  # 처음 확인할 때는 기준만 저장
 
         for qtype, cur in now.items():
+            if qtype not in known:
+                continue
             prev = prev_all.get(qtype)
             text, did = mention(rid)
             queue = QUEUE_TYPE_KO[qtype]
@@ -536,6 +544,7 @@ def check_promotions(friends, state):
                           "allowed_mentions": {"users": [did] if did else []}})
             sent += 1
             time.sleep(1)
+    state["rank_queues"] = list(QUEUE_TYPE_KO)
     return sent
 
 
@@ -715,6 +724,128 @@ def send_weekly_report(state, now=None):
     return 1
 
 
+# ---------------------------------------------------------------- 포지션별 지표
+# 15분 골드·경험치·CS 차이는 승패와 관련이 크다고 알려진 초반 지표라, 같은 포지션 상대와 비교해 저장한다.
+RIFT_QUEUES = {"400", "420", "430", "440", "490", "710"}  # 신속 대전(480)은 성장 속도가 달라 제외
+METRICS_PATH = os.path.join(os.path.dirname(DATA_PATH), "metrics.csv")
+METRICS_PER_RUN = 20     # 실행마다 채울 경기 수 (경기당 API 최대 2회, 한도는 2분에 100회)
+METRICS_MIN_GAMES = 3    # 이 판 수 이상인 포지션만 화면에 표시
+METRIC_FIELDS = ["match_id", "game_end_kst", "queue_id", "puuid", "position", "win",
+                 "gold_diff15", "xp_diff15", "cs_diff15", "kill_part", "dmg_share",
+                 "dpm", "cs_min", "gold_min", "vision_min", "control_wards",
+                 "objectives", "solo_kills"]
+POSITION_KO = {"TOP": "탑", "JUNGLE": "정글", "MIDDLE": "미드", "BOTTOM": "원딜", "UTILITY": "서포터"}
+# 포지션마다 역할이 달라서 보여 줄 지표도 다르다: (필드, 제목, 표시 형식)
+GOLD15, CS_MIN = ("gold_diff15", "15분 골드차", "{:+,.0f}"), ("cs_min", "분당 CS", "{:.1f}")
+KILL_PART, DMG_SHARE = ("kill_part", "킬 관여", "{:.0%}"), ("dmg_share", "딜 비중", "{:.0%}")
+VISION = ("vision_min", "분당 시야", "{:.2f}")
+POSITION_METRICS = {
+    "TOP": [GOLD15, ("cs_diff15", "15분 CS차", "{:+.1f}"), CS_MIN, DMG_SHARE],
+    "JUNGLE": [GOLD15, KILL_PART, ("objectives", "오브젝트", "{:.1f}회"), VISION],
+    "MIDDLE": [GOLD15, CS_MIN, KILL_PART, DMG_SHARE],
+    "BOTTOM": [GOLD15, CS_MIN, ("dpm", "분당 딜", "{:,.0f}"), DMG_SHARE],
+    "UTILITY": [("xp_diff15", "15분 경험치차", "{:+,.0f}"), KILL_PART, VISION,
+                ("control_wards", "제어 와드", "{:.1f}개")],
+}
+
+
+def read_csv(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def metric_row(match, timeline, puuid):
+    """경기 하나에서 한 사람의 지표. 15분 전에 끝났거나 상대를 못 찾으면 15분 값은 빈칸."""
+    info = match["info"]
+    people = info["participants"]
+    p = next(x for x in people if x["puuid"] == puuid)
+    team = [x for x in people if x["teamId"] == p["teamId"]]
+    minutes = max(info.get("gameDuration", 0) / 60, 1)
+    kills = sum(x["kills"] for x in team)
+    damage = sum(x.get("totalDamageDealtToChampions", 0) for x in team)
+    ch = p.get("challenges", {})
+    position = p.get("teamPosition", "")
+    my_damage = p.get("totalDamageDealtToChampions", 0)
+    row = {
+        "puuid": puuid, "position": position, "win": int(bool(p.get("win"))),
+        "kill_part": round((p["kills"] + p["assists"]) / kills, 4) if kills else "",
+        "dmg_share": round(my_damage / damage, 4) if damage else "",
+        "dpm": round(my_damage / minutes, 1),
+        "cs_min": round((p.get("totalMinionsKilled", 0) + p.get("neutralMinionsKilled", 0)) / minutes, 2),
+        "gold_min": round(p.get("goldEarned", 0) / minutes, 1),
+        "vision_min": round(p.get("visionScore", 0) / minutes, 2),
+        "control_wards": p.get("detectorWardsPlaced", ""),
+        "objectives": sum(ch.get(k, 0) for k in ("dragonTakedowns", "baronTakedowns", "riftHeraldTakedowns"))
+        if ch else "",
+        "solo_kills": ch.get("soloKills", ""),
+    }
+    rivals = [x for x in people if position and x.get("teamPosition") == position
+              and x["teamId"] != p["teamId"]]
+    frames = timeline["info"]["frames"] if timeline else []
+    # 마지막 프레임은 게임이 끝난 순간이라, 번호가 아니라 시각으로 15분 프레임을 찾는다
+    frame = next((f for f in frames if 895_000 <= f["timestamp"] < 960_000), None)
+    if frame and len(rivals) == 1:
+        me, rival = (frame["participantFrames"][str(x["participantId"])] for x in (p, rivals[0]))
+        row["gold_diff15"] = me["totalGold"] - rival["totalGold"]
+        row["xp_diff15"] = me["xp"] - rival["xp"]
+        row["cs_diff15"] = (me["minionsKilled"] + me["jungleMinionsKilled"]
+                            - rival["minionsKilled"] - rival["jungleMinionsKilled"])
+    return row
+
+
+def collect_metrics(state, fetched):
+    """matches.csv의 협곡 경기 중 지표가 없는 것을 최신 경기부터 채운다 (예전 경기 포함)."""
+    done = {r["match_id"] for r in read_csv(METRICS_PATH)}
+    todo = {}
+    for r in read_csv(DATA_PATH):
+        if r["queue_id"] in RIFT_QUEUES and r["match_id"] not in done:
+            todo.setdefault(r["match_id"], []).append(r)
+    order = sorted(todo, key=lambda m: todo[m][0]["game_end_kst"], reverse=True)
+    state["metrics_backlog"] = len(order)
+    for mid in order[:METRICS_PER_RUN]:
+        base = todo[mid]
+        match = fetched.get(mid) or riot_get(f"/lol/match/v5/matches/{mid}")
+        timeline = riot_get(f"/lol/match/v5/matches/{mid}/timeline") if match else None
+        ended = datetime.fromisoformat(base[0]["game_end_kst"])
+        if timeline is None and datetime.now(KST) - ended < timedelta(days=1):
+            continue  # Riot 기록이 늦는 것일 수 있어 다음 실행에서 다시 시도
+        rows = []
+        for b in base:
+            row = metric_row(match, timeline, b["puuid"]) if match else {"puuid": b["puuid"]}
+            rows.append({**row, "match_id": mid, "game_end_kst": b["game_end_kst"], "queue_id": b["queue_id"]})
+        new_file = not os.path.exists(METRICS_PATH)
+        with open(METRICS_PATH, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=METRIC_FIELDS)
+            if new_file:
+                w.writeheader()
+            w.writerows(rows)
+        state["metrics_backlog"] -= 1
+
+
+def position_stats(friends, now=None):
+    """{포지션: [(이름, 판 수, 승률, [표시할 값...])]}. 한 사람당 많이 한 포지션 2개까지."""
+    cutoff = (now or datetime.now(KST)) - timedelta(days=HISTORY_DAYS)
+    games = {}
+    for r in read_csv(METRICS_PATH):
+        if (r["puuid"] in friends and r["position"] in POSITION_KO
+                and datetime.fromisoformat(r["game_end_kst"]) >= cutoff):
+            games.setdefault(r["puuid"], {}).setdefault(r["position"], []).append(r)
+    out = {pos: [] for pos in POSITION_KO}
+    for puuid, rid in friends.items():
+        top = sorted(games.get(puuid, {}).items(), key=lambda x: -len(x[1]))[:2]
+        for pos, rows in top:
+            if len(rows) < METRICS_MIN_GAMES:
+                continue
+            values = []
+            for field, _, fmt in POSITION_METRICS[pos]:
+                nums = [float(r[field]) for r in rows if r[field] != ""]
+                values.append(fmt.format(sum(nums) / len(nums)) if nums else "-")
+            out[pos].append((display_name(rid), len(rows), sum(r["win"] == "1" for r in rows) / len(rows), values))
+    return {pos: rows for pos, rows in out.items() if rows}
+
+
 # ---------------------------------------------------------------- 티어 리더보드 + 변화 그래프
 def entry_score(e):
     """공식 티어를 그래프용 숫자로 (아이언4 0 ~ 다이아1 2799, 마스터 이상 2800+LP)."""
@@ -727,24 +858,26 @@ def entry_score(e):
     return TIERS.index(e["tier"]) * 400 + DIVISION.get(e["rank"], 0) * 100 + min(e.get("lp", 0), 100)
 
 
-LB_QUEUES = ["RANKED_SOLO_5x5", "RANKED_FLEX_SR"]
-LB_ICON = {"RANKED_SOLO_5x5": "🗡️", "RANKED_FLEX_SR": "👥"}
-LINE_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-               "#8c564b", "#e377c2", "#17becf", "#bcbd22", "#7f7f7f"]
+LB_QUEUES = ["RANKED_SOLO_5x5", "RANKED_FLEX_SR", "RANKED_PREMADE_5x5"]
+LB_KEYS = ["tiers", "trend", "stats"]  # 채널에 올려 두는 메시지 3개
+QUEUE_COLORS = ["#338ced", "#e76624", "#00a888"]  # 어두운 배경에서 색각 이상까지 검증한 조합
+CARD_BG, CARD_ROW, CARD_TEXT, CARD_SUB = "#191919", "#262626", "#efefef", "#b4b4b4"
+TIER_COLORS = {"IRON": "#7d7573", "BRONZE": "#b0713f", "SILVER": "#9fb0ba", "GOLD": "#e0b04a",
+               "PLATINUM": "#3fb5ac", "EMERALD": "#2fbf71", "DIAMOND": "#6f8cf0",
+               "MASTER": "#b06be0", "GRANDMASTER": "#e05656", "CHALLENGER": "#f2d06b"}
+CARD_W, CARD_PAD = 1000, 28
 
 
 def hist_value(point, qi):
-    """기록 한 점에서 큐별 점수. 예전 형식([시각, 솔랭])도 읽음."""
+    """기록 한 점에서 큐별 점수. 큐가 적던 예전 기록도 읽음."""
     return point[1 + qi] if len(point) > 1 + qi else None
 
 
-def score_label(t, step):
+def score_label(t):
     if t >= 2800:
         return "마스터" if t == 2800 else f"M+{t - 2800}"
     tier = TIERS[t // 400]
-    if step >= 400:
-        return TIER_KO[tier]
-    return f"{TIER_LETTER[tier]}{4 - (t % 400) // 100}"
+    return TIER_KO[tier] if t % 400 == 0 else f"{TIER_LETTER[tier]}{4 - (t % 400) // 100}"
 
 
 def setup_korean_font(plt):
@@ -756,86 +889,169 @@ def setup_korean_font(plt):
             return
 
 
-def render_queue_chart(friends, state, qi):
-    """큐 하나의 티어 변화 그래프 (디스코드에서 크게 보이도록 가로로 넓고 글자 크게)."""
+def new_card(height, title, note):
+    img = Image.new("RGB", (CARD_W, height), CARD_BG)
+    d = ImageDraw.Draw(img)
+    d.text((CARD_PAD, 24), title, font=get_font(38, True), fill=CARD_TEXT)
+    d.text((CARD_PAD, 78), note, font=get_font(23), fill=CARD_SUB)
+    return img, d
+
+
+def png_bytes(img):
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def render_tiers(friends, state, now):
+    """친구 × 큐 표. 공식 솔로 랭크 티어가 높은 순."""
+    people = sorted(friends.items(),
+                    key=lambda x: -(entry_score(state["rank"].get(x[0], {}).get(LB_QUEUES[0])) or -1))
+    top, row_h, name_w = 176, 96, 214
+    col_w = (CARD_W - 2 * CARD_PAD - name_w) // len(LB_QUEUES)
+    img, d = new_card(top + row_h * len(people) + 20, "롤 티어 현황",
+                      f"{now.strftime('%m/%d %H:%M')} 갱신 · 매일 오전 {DAY_START_HOUR}시 · LP · 승률 (판 수)")
+    for qi, q in enumerate(LB_QUEUES):
+        d.text((CARD_PAD + name_w + qi * col_w + 20, 130), QUEUE_TYPE_KO[q], font=get_font(25, True), fill=CARD_SUB)
+    for i, (puuid, rid) in enumerate(people):
+        y = top + i * row_h
+        d.rounded_rectangle((CARD_PAD, y, CARD_W - CARD_PAD, y + row_h - 8), radius=12, fill=CARD_ROW)
+        name_font = get_font(28, True)
+        d.text((CARD_PAD + 18, y + (row_h - 8) // 2), fit_text(d, display_name(rid), name_font, name_w - 26),
+               font=name_font, fill=CARD_TEXT, anchor="lm")
+        for qi, q in enumerate(LB_QUEUES):
+            x = CARD_PAD + name_w + qi * col_w
+            e = state["rank"].get(puuid, {}).get(q)
+            if entry_score(e) is None:
+                d.text((x + 20, y + (row_h - 8) // 2), "배치 전", font=get_font(24), fill=CARD_SUB, anchor="lm")
+                continue
+            d.rounded_rectangle((x + 4, y + 16, x + 10, y + row_h - 24), radius=3, fill=TIER_COLORS[e["tier"]])
+            games = e["wins"] + e["losses"]
+            rate = f" · {e['wins'] / games:.0%} ({games}판)" if games else ""
+            d.text((x + 20, y + 10), tier_text(e["tier"], e["rank"]), font=get_font(28, True), fill=CARD_TEXT)
+            sub_font = get_font(21)
+            d.text((x + 20, y + 50), fit_text(d, f"{e['lp']}LP{rate}", sub_font, col_w - 24),
+                   font=sub_font, fill=CARD_SUB)
+    return png_bytes(img)
+
+
+def render_trend(friends, state, now):
+    """사람마다 칸을 나눠 선이 겹치지 않게 그린 티어 변화 그래프. 선은 큐별로 하나씩."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.dates as mdates
     import matplotlib.pyplot as plt
     setup_korean_font(plt)
 
-    fig, ax = plt.subplots(figsize=(12, 6.2), dpi=100)
-    cutoff = datetime.now(KST) - timedelta(days=HISTORY_DAYS)
-    scores, all_x = [], []
-    for idx, (puuid, rid) in enumerate(friends.items()):
-        pts = [(datetime.fromisoformat(p[0]), hist_value(p, qi))
-               for p in state["tier_history"].get(puuid, [])
-               if datetime.fromisoformat(p[0]) >= cutoff]
-        pts = [(x, y) for x, y in pts if y is not None]
-        if not pts:
+    cutoff = now - timedelta(days=HISTORY_DAYS)
+    panels = []
+    for puuid, rid in friends.items():
+        hist = [(datetime.fromisoformat(p[0]), p) for p in state["tier_history"].get(puuid, [])]
+        lines = {}
+        for qi in range(len(LB_QUEUES)):
+            pts = [(t, hist_value(p, qi)) for t, p in hist if t >= cutoff and hist_value(p, qi) is not None]
+            if pts:
+                lines[qi] = pts
+        if lines:
+            panels.append((display_name(rid), lines))
+    rows = max(1, (len(panels) + 1) // 2)
+    height = 1.45 + 2.75 * rows
+    fig, axes = plt.subplots(rows, 2, figsize=(10, height), dpi=100, squeeze=False, facecolor=CARD_BG)
+    fig.text(0.028, 1 - 0.24 / height, f"티어 변화 · 최근 {HISTORY_DAYS}일", fontsize=27, color=CARD_TEXT,
+             fontweight="bold", va="top")
+    first = min((pts[0][0] for _, ls in panels for pts in ls.values()), default=now)
+    first = min(first, now - timedelta(days=6))  # 기록이 며칠뿐이어도 날짜축이 너무 좁지 않게
+    for ax, panel in zip(axes.flat, panels + [None] * (rows * 2 - len(panels))):
+        if panel is None:
+            ax.axis("off")
             continue
-        xs, ys = zip(*pts)
-        scores += ys
-        all_x += xs
-        ax.plot(xs, ys, marker="o", markersize=7, linewidth=3, label=display_name(rid),
-                color=LINE_COLORS[idx % len(LINE_COLORS)])  # 같은 사람은 두 그래프에서 같은 색
-
-    ax.set_title(f"{QUEUE_TYPE_KO[LB_QUEUES[qi]]} 티어 변화",
-                 loc="left", fontsize=22, pad=14)
-    if scores:
-        lo = max(0, (min(scores) // 100) * 100 - 100)
-        hi = (max(scores) // 100) * 100 + 200
-        step = 100 if hi - lo <= 800 else 400
-        ticks = list(range(int(lo // step * step), int(hi) + 1, step))
-        ax.set_yticks(ticks)
-        ax.set_yticklabels([score_label(t, step) for t in ticks], fontsize=15)
-        ax.set_ylim(lo, hi)
-        for t in range(0, int(hi) + 1, 400):  # 티어 경계선 (마스터 시작 포함)
-            if lo <= t <= hi:
-                ax.axhline(t, color="#888888", linewidth=1.2, alpha=0.6)
-        if max(all_x) - min(all_x) < timedelta(days=2):  # 기록이 하루치뿐일 때 날짜축 정리
-            mid = min(all_x)
-            ax.set_xlim(mid - timedelta(days=3), mid + timedelta(days=3))
-        ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False, fontsize=15)
+        name, lines = panel
+        for qi, pts in lines.items():
+            xs, ys = zip(*pts)
+            ax.plot(xs, ys, linewidth=2.6, color=QUEUE_COLORS[qi], solid_capstyle="round")
+            ax.plot(xs[-1:], ys[-1:], "o", markersize=9, color=QUEUE_COLORS[qi],
+                    markeredgecolor=CARD_BG, markeredgewidth=2)
+        ys = [y for pts in lines.values() for _, y in pts]
+        lo, hi = min(ys) // 100 * 100, max(ys) // 100 * 100 + 100
+        step = 100 if hi - lo <= 300 else 200 if hi - lo <= 800 else 400
+        lo = lo // step * step
+        ax.set_ylim(lo - step * 0.15, hi + step * 0.15)
+        ticks = range(lo, hi + 1, step)
+        ax.set_yticks(list(ticks), [score_label(t) for t in ticks])
+        ax.set_xlim(first, now + timedelta(days=1))
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=2, maxticks=4, tz=KST))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=KST))
+        ax.set_title(name, loc="left", fontsize=19, color=CARD_TEXT, fontweight="bold")
+        ax.tick_params(colors=CARD_SUB, labelsize=15, length=0)
+        ax.grid(axis="y", color="#383838", linewidth=1)
+        ax.set_facecolor(CARD_BG)
+        ax.spines[:].set_visible(False)
+    if panels:
+        handles = [plt.Line2D([], [], color=c, linewidth=4) for c in QUEUE_COLORS]
+        fig.legend(handles, [QUEUE_TYPE_KO[q] for q in LB_QUEUES], loc="upper left", ncols=3, frameon=False,
+                   bbox_to_anchor=(0.015, 1 - 0.68 / height), fontsize=16, labelcolor=CARD_TEXT)
     else:
-        ax.text(0.5, 0.5, "아직 기록된 티어가 없어요", ha="center", va="center",
-                transform=ax.transAxes, fontsize=18)
-        ax.set_yticks([])
-    ax.tick_params(axis="x", labelsize=14)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d", tz=KST))
-    ax.grid(axis="y", alpha=0.25)
-    ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
+        fig.text(0.5, 0.4, "아직 기록된 티어가 없어요", ha="center", fontsize=20, color=CARD_SUB)
+    fig.tight_layout(rect=(0.01, 0.01, 0.99, 1 - 1.15 / height), h_pad=1.6, w_pad=2)
     buf = BytesIO()
-    fig.savefig(buf, format="png", facecolor="white")
+    fig.savefig(buf, format="png", facecolor=CARD_BG)
     plt.close(fig)
     return buf.getvalue()
 
 
-def leaderboard_lines(friends, state, qtype):
-    rows = []
-    for puuid, rid in friends.items():
-        e = state["rank"].get(puuid, {}).get(qtype)
-        rows.append((entry_score(e), rid, e))
-    rows.sort(key=lambda r: (r[0] is None, -(r[0] or 0)))
+def render_stats(stats):
+    """포지션별로 묶은 지표 표. 순위 없이 등록 순서대로 보여 준다."""
+    top, head_h, row_h, name_w = 128, 58, 66, 340
+    height = top + sum(head_h + row_h * len(rows) + 14 for rows in stats.values()) + 14 if stats else 230
+    img, d = new_card(height, "포지션별 지표",
+                      f"최근 {HISTORY_DAYS}일 협곡 평균 · {METRICS_MIN_GAMES}판 이상 · 15분 차이는 같은 포지션 상대 기준")
+    if not stats:
+        d.text((CARD_PAD, 150), "아직 모인 경기가 부족해요", font=get_font(28), fill=CARD_SUB)
+    col_w = (CARD_W - 2 * CARD_PAD - name_w) // 4
+    y = top
+    for pos, rows in stats.items():
+        d.text((CARD_PAD, y + 12), POSITION_KO[pos], font=get_font(30, True), fill=CARD_TEXT)
+        for i, (_, title, _) in enumerate(POSITION_METRICS[pos]):
+            d.text((CARD_PAD + name_w + (i + 1) * col_w - 14, y + 20), title,
+                   font=get_font(21), fill=CARD_SUB, anchor="ra")
+        y += head_h
+        for name, games, rate, values in rows:
+            d.rounded_rectangle((CARD_PAD, y, CARD_W - CARD_PAD, y + row_h - 6), radius=10, fill=CARD_ROW)
+            mid, name_font = y + (row_h - 6) // 2, get_font(26, True)
+            d.text((CARD_PAD + 16, mid), fit_text(d, name, name_font, 170), font=name_font, fill=CARD_TEXT, anchor="lm")
+            d.text((CARD_PAD + name_w - 10, mid), f"{games}판 승률 {rate:.0%}", font=get_font(20), fill=CARD_SUB, anchor="rm")
+            for i, v in enumerate(values):
+                d.text((CARD_PAD + name_w + (i + 1) * col_w - 14, mid), v,
+                       font=get_font(27, True), fill=CARD_TEXT, anchor="rm")
+            y += row_h
+        y += 14
+    return png_bytes(img)
+
+
+def tiers_alt(friends, state):
+    """이미지를 볼 수 없을 때 읽히는 설명글."""
     lines = []
-    for i, (score, rid, e) in enumerate(rows, 1):
-        if e is None or score is None:
-            lines.append(f"{i}. **{display_name(rid)}** · 배치 전")
-            continue
-        games = e["wins"] + e["losses"]
-        rate = f" · {e['wins'] / games * 100:.0f}% ({e['wins']}승 {e['losses']}패)" if games else ""
-        lines.append(f"{i}. **{display_name(rid)}** · {tier_text(e['tier'], e['rank'])} · {e['lp']}LP{rate}")
-    return lines
+    for puuid, rid in friends.items():
+        parts = [f"{QUEUE_TYPE_KO[q]} {tier_text(e['tier'], e['rank'])} {e['lp']}LP"
+                 for q in LB_QUEUES if (e := state["rank"].get(puuid, {}).get(q)) and entry_score(e) is not None]
+        lines.append(f"{display_name(rid)}: {', '.join(parts) or '배치 전'}")
+    return "\n".join(lines)
 
 
-def lb_send(method, msg_id=None, payload=None, image=None):
+def stats_alt(stats):
+    lines = [f"{POSITION_KO[pos]} {name} {games}판: "
+             + ", ".join(f"{m[1]} {v}" for m, v in zip(POSITION_METRICS[pos], values))
+             for pos, rows in stats.items() for name, games, _, values in rows]
+    return "\n".join(lines) or "아직 모인 경기가 부족해요"
+
+
+def lb_send(method, msg_id=None, image=None, alt=""):
     """리더보드 채널 웹후크로 보내기/수정/삭제. 새로 보내면 메시지 ID를 돌려줌."""
     data, files = None, None
     if image is not None:
-        payload = dict(payload, attachments=[{"id": 0, "filename": "tier.png"}])
+        payload = {"username": BOT_NAME, "content": "",
+                   "attachments": [{"id": 0, "filename": "tier.png", "description": alt[:1024]}]}
         files = {"files[0]": ("tier.png", image, "image/png")}
-    if payload is not None:
         data = {"payload_json": json.dumps(payload, ensure_ascii=False)}
     if method == "post":
         r = requests.post(LEADERBOARD_WEBHOOK_URL, params={"wait": "true"}, data=data, files=files, timeout=30)
@@ -849,18 +1065,17 @@ def lb_send(method, msg_id=None, payload=None, image=None):
     return msg_id
 
 
-def update_leaderboard(friends, state):
-    """하루에 한 번(DAY_START_HOUR 이후 첫 실행) 리더보드 1개 + 그래프 2개 메시지를 갱신."""
+def update_leaderboard(friends, state, force=False):
+    """하루에 한 번(DAY_START_HOUR 이후 첫 실행) 이미지 메시지 3개를 갱신. force면 바로 갱신."""
     if not LEADERBOARD_WEBHOOK_URL or not friends:
         return 0
     now = datetime.now(KST)
     day_key = summary_window(now).date().isoformat()
     msgs = state.get("lb_messages", {})
-    if state.get("lb_day") == day_key and len(msgs) == 3:
+    if not force and state.get("lb_day") == day_key and set(msgs) == set(LB_KEYS):
         return 0
-    state["lb_day"] = day_key
 
-    # 티어 기록: 하루 한 점 [시각, 솔랭 점수, 자랭 점수]
+    # 티어 기록: 하루 한 점 [시각, 솔랭 점수, 자랭 점수, 5인 랭크 점수]
     cutoff = now - timedelta(days=HISTORY_DAYS + 30)
     for puuid in friends:
         cur = [entry_score(state["rank"].get(puuid, {}).get(q)) for q in LB_QUEUES]
@@ -871,34 +1086,22 @@ def update_leaderboard(friends, state):
             hist.append([now.isoformat(timespec="seconds")] + cur)
         state["tier_history"][puuid] = [h for h in hist if datetime.fromisoformat(h[0]) >= cutoff]
 
-    desc = []
-    for q in LB_QUEUES:
-        desc.append(f"**{LB_ICON[q]} {QUEUE_TYPE_KO[q]}**")
-        desc += leaderboard_lines(friends, state, q)
-        desc.append("")
-    board = {"username": BOT_NAME, "embeds": [{
-        "title": "🏆 롤 티어 현황",
-        "description": "\n".join(desc).strip(),
-        "color": 0xE67E22,
-        "footer": {"text": f"{now.strftime('%m/%d %H:%M')} 갱신 · 매일 오전 {DAY_START_HOUR}시 자동 갱신"},
-    }]}
-    chart_msg = {"username": BOT_NAME, "content": ""}
-    parts = [("board", board, None),
-             ("solo", chart_msg, render_queue_chart(friends, state, 0)),
-             ("flex", chart_msg, render_queue_chart(friends, state, 1))]
+    stats = position_stats(friends, now)
+    parts = {"tiers": (render_tiers(friends, state, now), tiers_alt(friends, state)),
+             "trend": (render_trend(friends, state, now), "친구별 큐별 티어 변화 그래프"),
+             "stats": (render_stats(stats), stats_alt(stats))}
+    state["lb_day"] = day_key
 
-    # 기존 메시지 3개를 수정. 하나라도 지워졌으면 순서를 지키려고 전부 새로 올림
-    if len(msgs) == 3:
-        ok = all(lb_send("patch", msgs[k], p, img) for k, p, img in parts)
-        if ok:
+    # 기존 메시지 3개를 수정. 하나라도 없으면 순서를 지키려고 전부 새로 올림
+    if set(msgs) == set(LB_KEYS):
+        if all(lb_send("patch", msgs[k], *parts[k]) for k in LB_KEYS):
             return 1
-        for mid in msgs.values():
-            lb_send("delete", mid)
-    new = {}
-    for k, p, img in parts:
-        new[k] = lb_send("post", payload=p, image=img)
+    for mid in msgs.values():
+        lb_send("delete", mid)
+    new = state["lb_messages"] = {}  # 중간에 실패해도 올린 메시지를 다음에 지울 수 있게 바로 기록
+    for k in LB_KEYS:
+        new[k] = lb_send("post", None, *parts[k])
         time.sleep(1)
-    state["lb_messages"] = new
     return 1
 
 
@@ -990,6 +1193,15 @@ def build_result_embed(match, friends, state, champ_ver, champs):
 
 
 # ---------------------------------------------------------------- 메인
+def run_safely(label, func, *args):
+    """부가 기능이 실패해도 상태는 저장되게 한다 (저장이 안 되면 같은 결과 알림이 반복됨)."""
+    try:
+        func(*args)
+    except Exception as e:
+        line = traceback.extract_tb(e.__traceback__)[-1].lineno
+        print(f"::warning::{label} 실패: {type(e).__name__} ({line}번째 줄)")
+
+
 def main():
     state = load_state()
     champ_ver, champs_by_name, champs_by_id = load_champions()
@@ -1061,8 +1273,13 @@ def main():
     # 6) 하루 요약 (매일 DAY_START_HOUR 이후 첫 실행) / 주간 리포트 (월요일 같은 시각)
     summaries_sent = send_daily_summary(state) + send_weekly_report(state)
 
-    # 7) 티어 리더보드·그래프 (별도 채널, 메시지 하나를 계속 수정)
-    update_leaderboard(friends, state)
+    # 7) 포지션별 지표 수집. 밀린 경기를 다 채운 순간에는 화면도 바로 갱신
+    had_backlog = state.get("metrics_backlog", 0) > 0
+    run_safely("지표 수집", collect_metrics, state, {m["metadata"]["matchId"]: m for m in matches})
+    caught_up = had_backlog and state.get("metrics_backlog") == 0
+
+    # 8) 티어·지표 화면 (별도 채널, 메시지 3개를 계속 수정)
+    run_safely("티어 화면", update_leaderboard, friends, state, caught_up)
 
     save_state(state)
     print(f"완료: 플레이어 {len(friends)}명 확인, 시작 알림 {starts_sent}개, 결과 알림 {results_sent}개, "

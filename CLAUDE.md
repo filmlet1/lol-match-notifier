@@ -45,8 +45,9 @@ cron-job.org (5분마다)
 
 | 파일 | 역할 |
 |---|---|
-| `lol_notifier.py` | 봇 전체 코드 (약 1,000줄, 단일 파일) |
+| `lol_notifier.py` | 봇 전체 코드 (약 1,300줄, 단일 파일) |
 | `.github/workflows/lol-notifier.yml` | GitHub Actions 워크플로 |
+| `test_notifier.py` | 네트워크 없이 도는 점검 (`python test_notifier.py`) |
 | `CLAUDE.md` | 이 안내서 |
 | `README.md` | 저장소 설명 |
 
@@ -88,7 +89,7 @@ cron-job.org (5분마다)
 
 ## 4. 상태 저장 (중요)
 
-- 상태는 `state/state.json`과 `state/matches.csv`이며, **GitHub Actions 캐시**(`lol-state-<run_id>`)에 저장된다. 실행마다 가장 최근 캐시를 복원하고, 성공하면 새 키로 저장한다.
+- 상태는 `state/state.json`, `state/matches.csv`, `state/metrics.csv`이며, **GitHub Actions 캐시**(`lol-state-<run_id>`)에 저장된다. 실행마다 가장 최근 캐시를 복원하고, 성공하면 새 키로 저장한다.
 - **Actions → Management → Caches의 `lol-state-*`는 지우면 안 된다.** 지우면 친구 등록, 기준점, 연승·최고 킬·숙련도 기록, 티어 그래프 기록, 경기 데이터 CSV가 전부 사라진다.
 - 다른 캐시: `noto-cjk-kr-v1`(한글 글꼴), `py-...`(파이썬 패키지). 실행 속도를 위한 것이라 지워도 다음 실행에서 다시 만들어진다.
 - **실패한 실행은 상태를 저장하지 않는다.** 그래서 실패해도 알림이 사라지지 않고, 다음 성공 실행 때 나간다. (단, 친구별 최근 10판만 확인하므로 오래 고장 나 있으면 오래된 판은 빠짐)
@@ -96,7 +97,7 @@ cron-job.org (5분마다)
 
 ### state.json 주요 키
 
-`puuids`(Riot ID → PUUID), `seen`(친구별 알린 경기 ID), `announced`(시작 알림 보낸 게임 ID), `streak`, `best_kills`, `rank`(솔랭·자랭 티어/LP/승패), `mastery`(챔피언별 숙련도 레벨), `tier_history`(`[시각, 솔랭점수, 자랭점수]` 하루 한 점), `last_daily`, `last_weekly`, `lb_day`, `lb_messages`(리더보드 메시지 ID 3개)
+`puuids`(Riot ID → PUUID), `seen`(친구별 알린 경기 ID), `announced`(시작 알림 보낸 게임 ID), `streak`, `best_kills`, `rank`(솔랭·자랭·5인 랭크 티어/LP/승패), `mastery`(챔피언별 숙련도 레벨), `tier_history`(`[시각, 솔랭점수, 자랭점수, 5인랭크점수]` 하루 한 점, 예전 기록은 더 짧음), `last_daily`, `last_weekly`, `lb_day`, `lb_messages`(리더보드 메시지 ID 3개), `rank_queues`(기준점을 잡은 랭크 큐), `metrics_backlog`(지표를 아직 못 채운 경기 수)
 
 ### 기준점(baseline) 규칙
 
@@ -112,10 +113,13 @@ cron-job.org (5분마다)
 1. **Riot ID → PUUID** (`riot_get` Account-V1, 처음 한 번만)
 2. **끝난 경기 찾기**: 친구별 최근 10판 중 안 알린 경기 → 경기별 한 번만 상세 조회
 3. **결과 알림** (`build_result_embed`): 같은 판 친구들은 메시지 하나로 묶음. 승리 😆 / 패배 🥲, 전원 패배면 "🫂 수고했어요! 다음 판은 꼭 이길 거예요", 3명 이상 함께 승리 시 "🎉 N명이 함께 승리!". 하이라이트: 펜타·쿼드라, 노데스, 최고 킬 경신(10킬 이상), 3연승 이상, 숙련도 5단위 달성(`check_mastery`). 5분 미만 다시하기 판은 생략. 보낸 경기는 `log_match`로 CSV에 기록.
-4. **승급·배치 완료 알림** (`check_promotions`): 솔랭·자랭 티어/디비전이 오르면 알림. **강등은 알리지 않음.**
+4. **승급·배치 완료 알림** (`check_promotions`): 솔랭·자랭·5인 랭크 티어/디비전이 오르면 알림. **강등은 알리지 않음.**
 5. **게임 시작 알림** (`check_live_games`, Spectator-V5): 같은 게임 ID면 한 번만, 같은 판 친구 전원 멘션. `LIVE_STYLE="text"`(기본, 블루팀/레드팀 2칸 임베드, 닉네임 `#태그` 생략 + `NAME_MAX`자 제한으로 정렬 유지) 또는 `"image"`(Pillow로 5vs5 그림, 투명 배경). 랭크면 평균 티어 표시. 로딩 화면이 시작돼야 잡힌다 (챔피언 선택 중엔 안 잡힘).
 6. **하루 요약 / 주간 리포트** (`send_daily_summary`, `send_weekly_report`): 기준 시각 `DAY_START_HOUR=6`(KST). 매일 6시 이후 첫 실행에 "어제", 월요일 6시 이후에 "지난주". 판 수, 함께한 판 승패, 최다 딜, 최고 KDA, 펜타·쿼드라, 친구별 판 수·모스트, MVP(최다 승리), 베스트 듀오.
-7. **티어 리더보드** (`update_leaderboard`): 별도 채널에 **메시지 3개**(순위 임베드, 솔랭 그래프, 자랭 그래프)를 올려 두고 **하루 한 번(6시 이후)** 수정. 하나라도 지워지면 순서 유지를 위해 3개를 지우고 새로 올림. 그래프는 matplotlib, 한글 글꼴은 Noto Sans CJK KR, 같은 친구는 두 그래프에서 같은 색, 마스터 이상은 `2800+LP`로 계산해 "마스터", "M+400" 식으로 표시.
+7. **포지션별 지표 수집** (`collect_metrics`): `matches.csv`의 협곡 경기(신속 대전 제외)마다 Match-V5 타임라인까지 조회해 `state/metrics.csv`에 저장. 예전 경기도 실행마다 최대 20판씩 최신순으로 채운다. 15분 골드·경험치·CS 차이는 같은 포지션 상대 기준.
+8. **티어·지표 화면** (`update_leaderboard`): 별도 채널에 **이미지 메시지 3개**(`tiers` 티어 표, `trend` 사람별 티어 변화, `stats` 포지션별 지표)를 올려 두고 **하루 한 번(6시 이후)** 수정. 밀린 지표를 다 채운 순간에도 한 번 갱신. 하나라도 지워지면 순서 유지를 위해 3개를 지우고 새로 올림. 포지션마다 보여 줄 지표는 `POSITION_METRICS`에서 바꾼다. 지표 표에는 순위·종합 점수를 넣지 않는다 (6번 정책).
+- 7·8번은 `run_safely`로 감싸서 실패해도 상태는 저장된다. 실패하면 Actions 실행 화면에 경고로 표시.
+- **5인 랭크**: 큐 번호 710, League-V4 값 `RANKED_PREMADE_5x5`. Riot 공식 `queues.json`에는 아직 없다. 2027-01-07까지로 알려진 기간 한정 모드.
 
 ### 주요 설정값 (파일 위쪽)
 
@@ -127,7 +131,7 @@ cron-job.org (5분마다)
 ### 워크플로 수동 실행 옵션 (Run workflow 창)
 
 - `test_webhook`: 디스코드에 연결 테스트 메시지 전송
-- `export_data`: `state/matches.csv`를 Artifacts(`match-data`, 7일 보관)로 내려받기 (엑셀 한글 깨짐 방지를 위해 utf-8-sig)
+- `export_data`: `state/`의 CSV 2개(`matches.csv`, `metrics.csv`)를 Artifacts(`match-data`, 7일 보관)로 내려받기 (엑셀 한글 깨짐 방지를 위해 utf-8-sig)
 
 ---
 
@@ -160,6 +164,6 @@ cron-job.org (5분마다)
 ## 8. 앞으로 해 볼 만한 것 (아직 안 함)
 
 - 게임 시작 알림의 챔피언 아이콘: 디스코드 애플리케이션 이모지(봇 앱, 최대 2,000개) 방식 검토
-- 포트폴리오: `matches.csv` + Match-V5 타임라인으로 15분 지표 수집, 로지스틱 회귀 분석, 듀오 시너지(표본이 작으니 베이지안 추정)
+- 포트폴리오: 쌓인 `metrics.csv`의 15분 지표로 로지스틱 회귀 분석, 듀오 시너지(표본이 작으니 베이지안 추정)
 - 카카오톡 "나에게 보내기" 개인 알림
 - 롤 외 기능: 배그 전적(공식 API), 에픽·스팀 무료 게임 알림 등

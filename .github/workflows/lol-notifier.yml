@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       export_data:
-        description: "쌓인 경기 데이터(matches.csv) 내려받기"
+        description: "쌓인 경기 데이터(CSV) 내려받기"
         type: boolean
         default: false
 
@@ -90,6 +90,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: match-data
-          path: state/matches.csv
+          path: state/*.csv
           retention-days: 7
           if-no-files-found: warn
