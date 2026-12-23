@@ -259,8 +259,8 @@ def get_font(size, bold=False):
 
 
 def get_icon(champ_key, ver, size):
-    if champ_key in _icon_cache:
-        return _icon_cache[champ_key]
+    if (champ_key, size) in _icon_cache:
+        return _icon_cache[champ_key, size]
     icon = None
     if champ_key and ver:
         try:
@@ -274,7 +274,7 @@ def get_icon(champ_key, ver, size):
             icon = None
     if icon is None:
         icon = Image.new("RGB", (size, size), (70, 72, 78))
-    _icon_cache[champ_key] = icon
+    _icon_cache[champ_key, size] = icon
     return icon
 
 
@@ -1245,16 +1245,20 @@ def send_analysis(friends):
 
 
 # ---------------------------------------------------------------- 랭크 리포트 (Run workflow에서 고를 때만)
-REPORT_GAMES = 20        # 최근 랭크 몇 판으로 만들지 (RANKED_QUEUE_TYPE의 큐를 모두 합쳐서)
+REPORT_GAMES = 20        # 주 라인으로 한 최근 랭크 몇 판으로 만들지 (RANKED_QUEUE_TYPE의 큐를 모두 합쳐서)
+REPORT_SCAN = 40         # 주 라인 판을 찾으려고 살펴볼 최대 경기 수
 REPORT_MIN_GAMES = 5     # 이보다 적으면 리포트를 만들지 않음
 BEHIND_COLOR = "#ff5c5c"
 GAP_MINUTES = [5, 10, 15, 20, 25, 30]
 GAP_FIELDS = [("CS 격차", lambda f: f["minionsKilled"] + f["jungleMinionsKilled"]),
               ("골드 격차", lambda f: f["totalGold"]), ("경험치 격차", lambda f: f["xp"])]
+EARLY_MS = 900_000       # 초반 지표의 기준 시각 (15분)
+
+# 아래 함수들은 모두 (참가자 p, 경기 정보 ctx) → 값. 계산할 수 없는 판은 None(평균에서 제외)
 
 
 def challenge(*keys):
-    """challenges 항목의 합. Riot이 값을 주지 않은 판은 None(평균에서 제외)."""
+    """challenges 항목의 합."""
     def get(p, ctx):
         ch = p.get("challenges", {})
         return sum(ch.get(k, 0) for k in keys) if any(k in ch for k in keys) else None
@@ -1265,11 +1269,6 @@ def per_minute(*keys):
     return lambda p, ctx: sum(p.get(k, 0) for k in keys) / ctx["minutes"]
 
 
-def frame_value(field_func):
-    """15분 시점의 값. 15분 전에 끝난 판은 None."""
-    return lambda p, ctx: field_func(ctx["frame15"][str(p["participantId"])]) if ctx["frame15"] else None
-
-
 def share_of_team(value):
     def get(p, ctx):
         total = sum(value(x) for x in ctx["people"] if x["teamId"] == p["teamId"])
@@ -1277,47 +1276,185 @@ def share_of_team(value):
     return get
 
 
+def per_gold(key):
+    return lambda p, ctx: p.get(key, 0) / (p["goldEarned"] / 1000) if p.get("goldEarned") else None
+
+
 def kill_part(p, ctx):
     kills = sum(x["kills"] for x in ctx["people"] if x["teamId"] == p["teamId"])
     return (p["kills"] + p["assists"]) / kills if kills else None
 
 
-def early_takedowns(other_lane):
-    """15분 전 킬 관여 수. other_lane이면 같은 포지션 상대가 아닌 사람을 잡은 것만 센다."""
+def frame_value(field_func):
+    """15분 시점의 값. 15분 전에 끝난 판은 None."""
+    return lambda p, ctx: field_func(ctx["frame15"][str(p["participantId"])]) if ctx["frame15"] else None
+
+
+def team_objective(kind):
+    return lambda p, ctx: ctx["objectives"].get(p["teamId"], {}).get(kind, {}).get("kills")
+
+
+def team_gold_gap(p, ctx):
+    gold = {True: 0, False: 0}
+    for x in ctx["people"]:
+        gold[x["teamId"] == p["teamId"]] += x.get("goldEarned", 0)
+    return (gold[True] - gold[False]) / ctx["minutes"]
+
+
+def first_to_level(level):
+    """맞라이너보다 먼저 그 레벨을 찍었으면 1."""
     def get(p, ctx):
-        if not ctx["frame15"]:
-            return None
-        me, rival = p["participantId"], ctx["rival_of"][p["participantId"]]
-        return sum(1 for e in ctx["early_kills"]
-                   if (e.get("killerId") == me or me in e.get("assistingParticipantIds", []))
-                   and not (other_lane and e.get("victimId") == rival))
+        me = ctx["levels"].get(p["participantId"], {}).get(level)
+        rival = ctx["levels"].get(ctx["rival_of"][p["participantId"]], {}).get(level)
+        return None if me is None and rival is None else float((me or 1e12) < (rival or 1e12))
     return get
 
 
-# (묶음, [(이름, 표시 형식, 계산, 낮을수록 좋은지)]). 왼쪽 칸과 오른쪽 칸
-REPORT_COLUMNS = [
-    [("성장", [("분당 CS", "{:.1f}", per_minute("totalMinionsKilled", "neutralMinionsKilled"), False),
-             ("분당 골드", "{:.0f}", per_minute("goldEarned"), False),
-             ("분당 골드 소비", "{:.0f}", per_minute("goldSpent"), False),
-             ("분당 경험치", "{:.0f}", per_minute("champExperience"), False),
-             ("적 정글 몬스터", "{:.1f}", challenge("enemyJungleMonsterKills"), False)]),
-     ("교전", [("킬 관여", "{:.0%}", kill_part, False),
-             ("분당 딜", "{:.0f}", per_minute("totalDamageDealtToChampions"), False),
-             ("딜 비중", "{:.0%}", share_of_team(lambda p: p.get("totalDamageDealtToChampions", 0)), False),
-             ("솔로 킬", "{:.1f}", challenge("soloKills"), False),
-             ("한 판 데스", "{:.1f}", lambda p, ctx: p["deaths"], True),
-             ("분당 사망 시간", "{:.1f}초", per_minute("totalTimeSpentDead"), True)])],
-    [("라인전", [("15분 레벨", "{:.1f}", frame_value(lambda f: f["level"]), False),
-              ("15분 CS", "{:.0f}", frame_value(GAP_FIELDS[0][1]), False),
-              ("포탑 방패", "{:.1f}", challenge("turretPlatesTaken"), False)]),
-     ("로밍·갱킹", [("15분 전 킬 관여", "{:.1f}", early_takedowns(False), False),
-                ("다른 라인 킬 관여", "{:.1f}", early_takedowns(True), False)]),
-     ("오브젝트", [("용", "{:.1f}", challenge("dragonTakedowns"), False),
-               ("바론·전령", "{:.1f}", challenge("baronTakedowns", "riftHeraldTakedowns"), False),
-               ("포탑", "{:.1f}", challenge("turretTakedowns"), False)]),
-     ("시야", [("분당 시야", "{:.2f}", per_minute("visionScore"), False),
-             ("제어 와드", "{:.1f}", lambda p, ctx: p.get("detectorWardsPlaced"), False),
-             ("와드 제거", "{:.1f}", lambda p, ctx: p.get("wardsKilled"), False)])],
+def involved(event):
+    return {event.get("killerId"), *event.get("assistingParticipantIds", [])}
+
+
+def in_lane(position, x, y):
+    """소환사의 협곡 좌표(0~14,800)가 자기 라인 근처인지. 경계는 대략 잡은 값."""
+    if position == "MIDDLE":
+        return abs(x - y) < 2200
+    if position == "TOP":
+        return y > x and min(x, 14_800 - y) < 2800
+    return x > y and min(y, 14_800 - x) < 2800  # 원딜·서포터
+
+
+def is_solo_kill(p, e, ctx):
+    me = p["participantId"]
+    return e.get("killerId") == me and e.get("victimId") == ctx["rival_of"][me] and involved(e) == {me}
+
+
+def is_gank_kill(p, e, ctx):
+    """아군 정글과 함께 잡은 킬. 내가 정글이면 라이너와 함께 잡은 킬."""
+    me, helpers = p["participantId"], involved(e)
+    if me not in helpers:
+        return False
+    if p["teamPosition"] == "JUNGLE":
+        return len(helpers) > 1
+    return ctx["junglers"].get(p["teamId"]) in helpers
+
+
+def is_gank_death(p, e, ctx):
+    enemy = next((j for team, j in ctx["junglers"].items() if team != p["teamId"]), None)
+    return e.get("victimId") == p["participantId"] and enemy in involved(e)
+
+
+def is_roam_kill(p, e, ctx):
+    return p["participantId"] in involved(e) and not in_lane(p["teamPosition"], **e["position"])
+
+
+def is_roam_death(p, e, ctx):
+    return e.get("victimId") == p["participantId"] and not in_lane(p["teamPosition"], **e["position"])
+
+
+def count_kills(rule, when, jungle=True):
+    """규칙에 맞는 킬 이벤트 수. when: "all", "early"(15분 전), "pre6"(6렙 전), "mid"(6~10렙)."""
+    def get(p, ctx):
+        if not ctx["frames"] or (p["teamPosition"] == "JUNGLE" and not jungle):
+            return None
+        levels = ctx["levels"].get(p["participantId"], {})
+        six, eleven = levels.get(6, 1e12), levels.get(11, 1e12)
+        start, end = {"all": (0, 1e12), "early": (0, EARLY_MS), "pre6": (0, six), "mid": (six, eleven)}[when]
+        return sum(1 for e in ctx["kills"] if start <= e["timestamp"] < end and rule(p, e, ctx))
+    return get
+
+
+def early_towers(p, ctx):
+    if not ctx["frames"]:
+        return None
+    return sum(1 for e in ctx["events"] if e.get("type") == "BUILDING_KILL" and e.get("buildingType") == "TOWER_BUILDING"
+               and e["timestamp"] < 840_000 and p["participantId"] in involved(e))
+
+
+def find_teamfights(kills):
+    """15초 안에 이어지고 서로 가까운 킬이 3개 이상이면 한타로 본다 (직접 정한 기준)."""
+    fights = []
+    for e in kills:
+        last = fights[-1][-1] if fights else None
+        if last and e["timestamp"] - last["timestamp"] <= 15_000 and \
+                abs(e["position"]["x"] - last["position"]["x"]) + abs(e["position"]["y"] - last["position"]["y"]) < 6000:
+            fights[-1].append(e)
+        else:
+            fights.append([e])
+    return [f for f in fights if len(f) >= 3]
+
+
+def teamfight(kind):
+    def get(p, ctx):
+        me = p["participantId"]
+        joined = [f for f in ctx["fights"] if any(me in involved(e) or e.get("victimId") == me for e in f)]
+        if kind == "count":
+            return len(joined) if ctx["frames"] else None
+        if kind == "rate":
+            return len(joined) / len(ctx["fights"]) if ctx["fights"] else None
+        return sum(any(e.get("victimId") == me for e in f) for f in joined) / len(joined) if joined else None
+    return get
+
+
+def by_time(name, rule, lower=False, jungle=True, total=False):
+    """같은 규칙을 시기별로 센 줄들."""
+    spans = ([("all", "전체")] if total else []) + [("early", "15분 전"), ("pre6", "6렙 전"), ("mid", "6~10렙")]
+    return [(f"{label} {name}", "{:.2f}", count_kills(rule, when, jungle), lower) for when, label in spans]
+
+
+# (묶음, [(이름, 표시 형식, 계산, 낮을수록 좋은지)]). 마지막 값이 None이면 좋고 나쁨이 없는 지표
+REPORT_SECTIONS = [
+    ("성장", [("분당 경험치", "{:.0f}", per_minute("champExperience"), False),
+            ("분당 CS", "{:.1f}", per_minute("totalMinionsKilled", "neutralMinionsKilled"), False),
+            ("분당 골드", "{:.0f}", per_minute("goldEarned"), False),
+            ("분당 골드 소비", "{:.0f}", per_minute("goldSpent"), False),
+            ("분당 중립 몬스터", "{:.2f}", per_minute("neutralMinionsKilled"), False),
+            ("적 정글 몬스터", "{:.1f}", challenge("enemyJungleMonsterKills"), False),
+            ("아군 정글 몬스터", "{:.1f}", challenge("alliedJungleMonsterKills"), None)]),
+    ("교전", [("KDA (판 평균)", "{:.2f}", lambda p, ctx: (p["kills"] + p["assists"]) / max(p["deaths"], 1), False),
+            ("분당 킬", "{:.2f}", per_minute("kills"), False),
+            ("분당 데스", "{:.2f}", per_minute("deaths"), True),
+            ("분당 어시스트", "{:.2f}", per_minute("assists"), False),
+            ("킬 관여율", "{:.0%}", kill_part, False),
+            ("분당 챔피언 딜", "{:.0f}", per_minute("totalDamageDealtToChampions"), False),
+            ("팀 딜 비중", "{:.1%}", share_of_team(lambda p: p.get("totalDamageDealtToChampions", 0)), False),
+            ("골드 1천당 딜", "{:.0f}", per_gold("totalDamageDealtToChampions"), False),
+            ("골드 1천당 받은 피해", "{:.0f}", per_gold("totalDamageTaken"), None),
+            ("팀 받은 피해 비중", "{:.1%}", share_of_team(lambda p: p.get("totalDamageTaken", 0)), None),
+            ("분당 사망 시간", "{:.1f}초", per_minute("totalTimeSpentDead"), True)]),
+    ("한타", [("한타 참여율", "{:.0%}", teamfight("rate"), False),
+            ("한 판 한타 참여", "{:.1f}회", teamfight("count"), False),
+            ("한타 사망률", "{:.0%}", teamfight("death"), True)]),
+    ("유틸리티", [("분당 CC 시간", "{:.2f}초", per_minute("timeCCingOthers"), False),
+              ("분당 아군 보호막", "{:.0f}", per_minute("totalDamageShieldedOnTeammates"), False),
+              ("분당 아군 회복", "{:.0f}", per_minute("totalHealsOnTeammates"), False),
+              ("투사체 적중", "{:.0f}", challenge("skillshotsHit"), False)]),
+    ("오브젝트", [("분당 건물 피해", "{:.0f}", per_minute("damageDealtToBuildings"), False),
+              ("포탑 철거 참여", "{:.1f}", lambda p, ctx: p.get("turretTakedowns"), False),
+              ("팀 용 처치", "{:.1f}", team_objective("dragon"), False),
+              ("팀 바론 처치", "{:.1f}", team_objective("baron"), False),
+              ("팀 포탑 파괴", "{:.1f}", team_objective("tower"), False),
+              ("분당 팀 골드 격차", "{:+.0f}", team_gold_gap, False)]),
+    ("레벨", [("선 2렙", "{:.0%}", first_to_level(2), False), ("선 3렙", "{:.0%}", first_to_level(3), False),
+            ("선 6렙", "{:.0%}", first_to_level(6), False),
+            ("15분 레벨", "{:.1f}", frame_value(lambda f: f["level"]), False),
+            ("최대 레벨 격차", "{:.1f}", challenge("maxLevelLeadLaneOpponent"), False)]),
+    ("라인전·타워", [("15분 CS", "{:.0f}", frame_value(GAP_FIELDS[0][1]), False),
+                ("최대 CS 격차", "{:.0f}", challenge("maxCsAdvantageOnLaneOpponent"), False),
+                ("14분 전 타워 파괴", "{:.2f}", early_towers, False),
+                ("타워 방패", "{:.1f}", challenge("turretPlatesTaken"), False),
+                ("적 타워 근처 킬", "{:.1f}", challenge("killsNearEnemyTurret"), False),
+                ("아군 타워 아래 킬", "{:.1f}", challenge("killsUnderOwnTurret"), False),
+                ("퍼블", "{:.0%}", lambda p, ctx: float(bool(p.get("firstBloodKill"))), False)]),
+    ("솔로킬 (상대 = 내 데스)", by_time("솔로킬", is_solo_kill, total=True)),
+    ("갱킹", by_time("갱킹 킬", is_gank_kill) + by_time("갱킹 사망", is_gank_death, lower=True, jungle=False)),
+    ("로밍", by_time("로밍 킬", is_roam_kill, jungle=False)
+     + by_time("로밍 사망", is_roam_death, lower=True, jungle=False)),
+    ("시야", [("분당 시야 점수", "{:.2f}", per_minute("visionScore"), False),
+            ("분당 와드 설치", "{:.2f}", per_minute("wardsPlaced"), False),
+            ("분당 와드 제거", "{:.2f}", per_minute("wardsKilled"), False),
+            ("제어 와드 구매", "{:.1f}개", lambda p, ctx: p.get("visionWardsBoughtInGame"), False),
+            ("제어 와드 설치", "{:.1f}개", lambda p, ctx: p.get("detectorWardsPlaced"), False),
+            ("강·적진 제어 와드 유지", "{:.0%}", challenge("controlWardTimeCoverageInRiverOrEnemyHalf"), False)]),
 ]
 
 
@@ -1326,56 +1463,94 @@ def report_game(match, timeline, puuid):
     info = match["info"]
     people = info["participants"]
     me = next(p for p in people if p["puuid"] == puuid)
-    lanes = {}
-    for p in people:
-        lanes.setdefault(p.get("teamPosition"), []).append(p)
-    pair = lanes.get(me.get("teamPosition"), [])
+    pair = [p for p in people if p.get("teamPosition") == me.get("teamPosition")]
     if me.get("teamPosition") not in POSITION_KO or len(pair) != 2 or pair[0]["teamId"] == pair[1]["teamId"]:
         return None
     rival = pair[0] if pair[1] is me else pair[1]
-    rival_of = {me["participantId"]: rival["participantId"], rival["participantId"]: me["participantId"]}
     frames = timeline["info"]["frames"] if timeline else []
-    frame15 = frame_at(frames, 15)
-    ctx = {"people": people, "minutes": max(info["gameDuration"] / 60, 1), "rival_of": rival_of, "frame15": frame15,
-           "early_kills": [e for f in frames for e in f.get("events", [])
-                           if e.get("type") == "CHAMPION_KILL" and e["timestamp"] < 900_000]}
-    values = {label: (func(me, ctx), func(rival, ctx))
-              for column in REPORT_COLUMNS for _, rows in column for label, _, func, _ in rows}
+    events = [e for f in frames for e in f.get("events", [])]
+    kills = [e for e in events if e.get("type") == "CHAMPION_KILL"]
+    levels = {}
+    for e in events:
+        if e.get("type") == "LEVEL_UP":
+            levels.setdefault(e["participantId"], {}).setdefault(e["level"], e["timestamp"])
+    ctx = {"people": people, "minutes": max(info["gameDuration"] / 60, 1), "frames": frames, "events": events,
+           "kills": kills, "levels": levels, "fights": find_teamfights(kills), "frame15": frame_at(frames, 15),
+           "rival_of": {me["participantId"]: rival["participantId"], rival["participantId"]: me["participantId"]},
+           "junglers": {p["teamId"]: p["participantId"] for p in people if p.get("teamPosition") == "JUNGLE"},
+           "objectives": {t["teamId"]: t.get("objectives", {}) for t in info.get("teams", [])}}
+    values = {label: (func(me, ctx), func(rival, ctx)) for _, rows in REPORT_SECTIONS for label, _, func, _ in rows}
     gaps = {}
     for minute in GAP_MINUTES:
         at = frame_at(frames, minute)
         if at:
             a, b = at[str(me["participantId"])], at[str(rival["participantId"])]
             gaps[minute] = [func(a) - func(b) for _, func in GAP_FIELDS]
-    return {"win": bool(me["win"]), "queue": info.get("queueId"), "position": me["teamPosition"], "champion": me["championName"],
-            "kda": (me["kills"], me["deaths"], me["assists"]), "minutes": ctx["minutes"],
-            "end": info.get("gameEndTimestamp") or info.get("gameCreation", 0), "values": values, "gaps": gaps}
+    return {"win": bool(me["win"]), "queue": info.get("queueId"), "position": me["teamPosition"],
+            "champion": me["championName"], "kda": (me["kills"], me["deaths"], me["assists"]),
+            "minutes": ctx["minutes"], "end": info.get("gameEndTimestamp") or info.get("gameCreation", 0),
+            "values": values, "gaps": gaps}
 
 
 def ranked_games(puuid, cache):
-    """솔랭·자랭·5인 랭크를 합친 최근 REPORT_GAMES판 (최신 경기가 앞). 다시하기는 건너뛴다."""
+    """솔랭·자랭·5인 랭크를 합쳐, 주 라인으로 한 최근 REPORT_GAMES판 (최신 경기가 앞)."""
     ids = []
     for queue_id in RANKED_QUEUE_TYPE:
         ids += riot_get(f"/lol/match/v5/matches/by-puuid/{puuid}/ids",
-                        params={"queue": queue_id, "start": 0, "count": REPORT_GAMES + 5}) or []
+                        params={"queue": queue_id, "start": 0, "count": REPORT_SCAN}) or []
     ids.sort(key=lambda mid: int(mid.split("_")[1]), reverse=True)  # 경기 번호는 시간순으로 커진다
+
+    def fetch(path):
+        if path not in cache:
+            cache[path] = riot_get(path)
+        return cache[path]
+
+    def position_in(mid):
+        info = (fetch(f"/lol/match/v5/matches/{mid}") or {}).get("info", {})
+        if info.get("gameDuration", 0) < 300:  # 다시하기
+            return None
+        return next((p.get("teamPosition") for p in info["participants"] if p["puuid"] == puuid), None)
+
+    recent = [pos for mid in ids[:REPORT_GAMES] if (pos := position_in(mid)) in POSITION_KO]
+    if not recent:
+        return []
+    main = max(recent, key=recent.count)
     games = []
-    for mid in ids:
+    for mid in ids[:REPORT_SCAN]:
         if len(games) == REPORT_GAMES:
             break
-        if mid not in cache:
-            match = riot_get(f"/lol/match/v5/matches/{mid}")
-            played = match and match["info"].get("gameDuration", 0) >= 300
-            cache[mid] = (match, riot_get(f"/lol/match/v5/matches/{mid}/timeline")) if played else None
-        game = report_game(*cache[mid], puuid) if cache[mid] else None
-        if game:
-            games.append(game)
+        if position_in(mid) == main:  # 타임라인은 주 라인 판만 조회해 API 호출을 아낀다
+            path = f"/lol/match/v5/matches/{mid}"
+            game = report_game(fetch(path), fetch(path + "/timeline"), puuid)
+            if game:
+                games.append(game)
     return games
 
 
 def mean(values):
     values = [v for v in values if v is not None]
     return sum(values) / len(values) if values else None
+
+
+def summarize(games):
+    """지표마다 (묶음, 이름, 내 값, 상대 값, 앞섬/뒤처짐/None, 차이의 뚜렷함)."""
+    out = []
+    for section, rows in REPORT_SECTIONS:
+        for label, fmt, _, lower in rows:
+            pairs = [p for g in games if None not in (p := g["values"][label])]
+            if not pairs:
+                continue
+            mine, rival = mean([p[0] for p in pairs]), mean([p[1] for p in pairs])
+            texts = fmt.format(mine), fmt.format(rival)
+            ahead = None
+            if lower is not None and texts[0] != texts[1]:  # 화면에 같은 숫자로 보이면 표시하지 않는다
+                ahead = (mine < rival) == lower
+            # 차이가 판마다 들쭉날쭉하면 작아지는 값 (평균 차이 ÷ 표준오차)
+            diffs = [a - b for a, b in pairs]
+            var = sum((x - (mine - rival)) ** 2 for x in diffs) / max(len(diffs) - 1, 1)
+            clear = abs(mine - rival) / (var / len(diffs)) ** 0.5 if var and len(diffs) >= REPORT_MIN_GAMES else 0
+            out.append((section, label, *texts, ahead, clear))
+    return out
 
 
 def render_gaps(games):
@@ -1411,22 +1586,39 @@ def render_gaps(games):
     return Image.open(buf).convert("RGB")
 
 
-def count_text(items, limit):
-    """[(이름, 승리 여부)] → '미드 14판 8승 · 정글 6판 3승'"""
-    groups = {}
-    for name, win in items:
-        groups.setdefault(name, []).append(win)
-    top = sorted(groups.items(), key=lambda x: -len(x[1]))[:limit]
-    return " · ".join(f"{name} {len(w)}판 {sum(w)}승" for name, w in top)
+def paste_portrait(img, champ_key, ver, x, y, size):
+    """챔피언 초상화를 동그랗게 붙인다."""
+    mask = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    img.paste(get_icon(champ_key, ver, size), (x, y), mask.resize((size, size), Image.LANCZOS))
 
 
-def render_report(name, tier, games, champs_by_name):
-    row_h, head_h, gap = 42, 50, 14
-    heights = [sum(head_h + row_h * len(rows) + gap for _, rows in column) for column in REPORT_COLUMNS]
-    table_top = 744
+def draw_mark(d, x, y, ahead, anchor="rm"):
+    d.text((x, y), "▲" if ahead else "▼", font=get_font(17),
+           fill=QUEUE_COLORS[0] if ahead else BEHIND_COLOR, anchor=anchor)
+
+
+def render_report(name, tier, games, stats, champs_by_name, ver):
+    """첫 번째 그림: 전적, 챔피언, 시간대별 격차, 차이가 큰 지표."""
+    champs = {}
+    for g in games:
+        champs.setdefault(g["champion"], []).append(g["win"])
+    champs = sorted(champs.items(), key=lambda x: (-len(x[1]), -sum(x[1])))[:6]
+    marked = sorted((s for s in stats if s[4] is not None and s[5] >= 1), key=lambda s: -s[5])
+    best, worst = ([s for s in marked if s[4] is side][:5] for side in (True, False))
+    card_h = 104
+    chart_top = 322 + card_h * ((len(champs) + 2) // 3) + 14
+    list_top = chart_top + 356
+    img = Image.new("RGB", (CARD_W, list_top + 62 + 46 * max(len(best), len(worst), 1) + 22), CARD_BG)
+    d = ImageDraw.Draw(img)
+
+    def champ(key):
+        return champs_by_name.get(key.lower(), (key, key))
+
     days = [datetime.fromtimestamp(g["end"] / 1000, KST).strftime("%m/%d") for g in games]
-    img, d = new_card(table_top + max(heights) + 20, f"{name} 랭크 리포트",
-                      f"{tier} · 최근 {len(games)}판 ({days[-1]}~{days[0]}) · 비교 대상은 같은 판의 맞라이너")
+    paste_portrait(img, champ(champs[0][0])[0], ver, CARD_PAD, 24, 88)
+    d.text((CARD_PAD + 108, 26), f"{name} {POSITION_KO[games[0]['position']]} 리포트", font=get_font(38, True), fill=CARD_TEXT)
+    d.text((CARD_PAD + 108, 80), f"{tier} · 랭크 최근 {len(games)}판 ({days[-1]}~{days[0]})", font=get_font(23), fill=CARD_SUB)
 
     wins = sum(g["win"] for g in games)
     k, de, a = (sum(g["kda"][i] for g in games) for i in range(3))
@@ -1435,60 +1627,101 @@ def render_report(name, tier, games, champs_by_name):
     tile_w = (CARD_W - 2 * CARD_PAD - 3 * 12) // 4
     for i, (label, value) in enumerate(tiles):
         x = CARD_PAD + i * (tile_w + 12)
-        d.rounded_rectangle((x, 124, x + tile_w, 214), radius=12, fill=CARD_ROW)
-        d.text((x + 18, 134), label, font=get_font(20), fill=CARD_SUB)
-        d.text((x + 18, 162), value, font=get_font(32, True), fill=CARD_TEXT)
-    champ_items = [(champs_by_name.get(g["champion"].lower(), (None, g["champion"]))[1], g["win"]) for g in games]
-    for y, label, text in ((232, "랭크", count_text([(QUEUE_NAMES[g["queue"]].replace(" 랭크", ""), g["win"]) for g in games], 3)),
-                           (270, "포지션", count_text([(POSITION_KO[g["position"]], g["win"]) for g in games], 3)),
-                           (308, "챔피언", count_text(champ_items, 3))):
-        d.text((CARD_PAD, y), label, font=get_font(22), fill=CARD_SUB)
-        d.text((CARD_PAD + 90, y), fit_text(d, text, get_font(23, True), CARD_W - 2 * CARD_PAD - 90),
-               font=get_font(23, True), fill=CARD_TEXT)
+        d.rounded_rectangle((x, 130, x + tile_w, 220), radius=12, fill=CARD_ROW)
+        d.text((x + 18, 140), label, font=get_font(20), fill=CARD_SUB)
+        d.text((x + 18, 168), value, font=get_font(32, True), fill=CARD_TEXT)
+    queues = {}
+    for g in games:
+        queues.setdefault(QUEUE_NAMES[g["queue"]], []).append(g["win"])
+    d.text((CARD_PAD, 232), " · ".join(f"{q} {len(w)}판 {sum(w)}승" for q, w in queues.items()),
+           font=get_font(22), fill=CARD_SUB)
 
-    d.text((CARD_PAD, 364), "시간대별 맞라이너와의 격차", font=get_font(28, True), fill=CARD_TEXT)
+    d.text((CARD_PAD, 274), "챔피언", font=get_font(28, True), fill=CARD_TEXT)
+    card_w = (CARD_W - 2 * CARD_PAD - 2 * 12) // 3
+    for i, (key, results) in enumerate(champs):
+        x, y = CARD_PAD + i % 3 * (card_w + 12), 322 + i // 3 * card_h
+        d.rounded_rectangle((x, y, x + card_w, y + card_h - 12), radius=12, fill=CARD_ROW)
+        champ_key, champ_ko = champ(key)
+        paste_portrait(img, champ_key, ver, x + 12, y + 12, 68)
+        left, right, won = x + 94, x + card_w - 14, sum(results)
+        rate = f"{won / len(results):.0%}"
+        d.text((right, y + 12), rate, font=get_font(24, True), fill=CARD_TEXT, anchor="ra")
+        room = right - left - d.textlength(rate, font=get_font(24, True)) - 10
+        d.text((left, y + 12), fit_text(d, champ_ko, get_font(24, True), room), font=get_font(24, True), fill=CARD_TEXT)
+        d.text((left, y + 45), f"{won}승 {len(results) - won}패", font=get_font(19), fill=CARD_SUB)
+        split = left + (right - left) * won // len(results)
+        if won < len(results):
+            d.rectangle((split + (2 if won else 0), y + 74, right, y + 80), fill=QUEUE_COLORS[1])
+        if won:
+            d.rectangle((left, y + 74, split, y + 80), fill=QUEUE_COLORS[0])
+
+    d.text((CARD_PAD, chart_top), "시간대별 맞라이너와의 격차", font=get_font(28, True), fill=CARD_TEXT)
     for x, label, color in ((CARD_W - 270, "이긴 판", QUEUE_COLORS[0]), (CARD_W - 140, "진 판", QUEUE_COLORS[1])):
-        d.rounded_rectangle((x, 378, x + 24, 384), radius=3, fill=color)
-        d.text((x + 32, 381), label, font=get_font(21), fill=CARD_TEXT, anchor="lm")
-    img.paste(render_gaps(games), (CARD_PAD, 412))
-    for x, mark, color, text in ((CARD_PAD, "▲", QUEUE_COLORS[0], "맞라이너보다 앞섬"),
-                                 (CARD_PAD + 230, "▼", BEHIND_COLOR, "맞라이너보다 뒤처짐")):
-        d.text((x, 722), mark, font=get_font(17), fill=color, anchor="lm")
-        d.text((x + 26, 722), text, font=get_font(20), fill=CARD_SUB, anchor="lm")
+        d.rounded_rectangle((x, chart_top + 15, x + 24, chart_top + 21), radius=3, fill=color)
+        d.text((x + 32, chart_top + 18), label, font=get_font(21), fill=CARD_TEXT, anchor="lm")
+    img.paste(render_gaps(games), (CARD_PAD, chart_top + 48))
 
-    col_w = (CARD_W - 2 * CARD_PAD - 32) // 2
-    for ci, column in enumerate(REPORT_COLUMNS):
-        x, y = CARD_PAD + ci * (col_w + 32), table_top
-        mine_x, rival_x = x + col_w - 112, x + col_w - 12
-        for title, rows in column:
-            d.text((x, y + 8), title, font=get_font(26, True), fill=CARD_TEXT)
-            d.text((mine_x, y + 16), "나", font=get_font(19), fill=CARD_SUB, anchor="ra")
-            d.text((rival_x, y + 16), "상대", font=get_font(19), fill=CARD_SUB, anchor="ra")
+    col_w = (CARD_W - 2 * CARD_PAD - 24) // 2
+    for ci, (title, rows, ahead) in enumerate((("맞라이너보다 앞선 지표", best, True), ("더 키워 볼 지표", worst, False))):
+        x, y = CARD_PAD + ci * (col_w + 24), list_top
+        draw_mark(d, x, y + 20, ahead, "lm")
+        d.text((x + 26, y), title, font=get_font(27, True), fill=CARD_TEXT)
+        y += 48
+        if not rows:
+            d.text((x, y + 8), "차이가 뚜렷한 지표가 없어요", font=get_font(22), fill=CARD_SUB)
+        for _, label, mine, rival, _, _ in rows:
+            d.rounded_rectangle((x, y, x + col_w, y + 40), radius=8, fill=CARD_ROW)
+            d.text((x + 14, y + 20), label, font=get_font(22), fill=CARD_TEXT, anchor="lm")
+            versus = f"상대 {rival}"
+            d.text((x + col_w - 14, y + 20), versus, font=get_font(20), fill=CARD_SUB, anchor="rm")
+            d.text((x + col_w - 28 - d.textlength(versus, font=get_font(20)), y + 20), mine,
+                   font=get_font(23, True), fill=CARD_TEXT, anchor="rm")
+            y += 46
+    return png_bytes(img)
+
+
+def render_details(name, position, stats):
+    """두 번째 그림: 모든 지표를 맞라이너와 나란히."""
+    row_h, head_h, gap, top = 38, 46, 14, 162
+    sections = {}
+    for s in stats:
+        sections.setdefault(s[0], []).append(s)
+    heights = {title: head_h + row_h * len(rows) + gap for title, rows in sections.items()}
+    columns, used = [[], []], [0, 0]
+    for title in sections:  # 왼쪽을 절반까지 채우고 나머지는 오른쪽
+        ci = 0 if used[0] + heights[title] / 2 <= sum(heights.values()) / 2 and not columns[1] else 1
+        columns[ci].append(title)
+        used[ci] += heights[title]
+    img, d = new_card(top + max(used) + 14, f"{name} {POSITION_KO[position]} 상세 지표",
+                      "한 판 평균 · 비교 대상은 같은 판에서 만난 맞라이너")
+    for x, ahead, text in ((CARD_PAD, True, "맞라이너보다 앞섬"), (CARD_PAD + 230, False, "맞라이너보다 뒤처짐")):
+        draw_mark(d, x, 134, ahead, "lm")
+        d.text((x + 26, 134), text, font=get_font(20), fill=CARD_SUB, anchor="lm")
+    col_w = (CARD_W - 2 * CARD_PAD - 24) // 2
+    for ci, titles in enumerate(columns):
+        x, y = CARD_PAD + ci * (col_w + 24), top
+        mine_x, rival_x = x + col_w - 104, x + col_w - 12
+        for title in titles:
+            rows = sections[title]
+            d.text((x, y + 6), title, font=get_font(24, True), fill=CARD_TEXT)
+            d.text((mine_x, y + 14), "나", font=get_font(18), fill=CARD_SUB, anchor="ra")
+            d.text((rival_x, y + 14), "상대", font=get_font(18), fill=CARD_SUB, anchor="ra")
             y += head_h
-            d.rounded_rectangle((x, y - 4, x + col_w, y + row_h * len(rows) + 2), radius=10, fill=CARD_ROW)
-            for label, fmt, _, lower_better in rows:
-                pairs = [g["values"][label] for g in games]
-                pairs = [p for p in pairs if None not in p]
-                mine, rival = mean([p[0] for p in pairs]), mean([p[1] for p in pairs])
+            d.rounded_rectangle((x, y - 3, x + col_w, y + row_h * len(rows) + 2), radius=10, fill=CARD_ROW)
+            for _, label, mine, rival, ahead, _ in rows:
                 mid = y + row_h // 2
-                d.text((x + 14, mid), label, font=get_font(22), fill=CARD_SUB, anchor="lm")
-                if mine is None:
-                    d.text((mine_x, mid), "-", font=get_font(24, True), fill=CARD_TEXT, anchor="rm")
-                else:
-                    text = fmt.format(mine)
-                    ahead = mine < rival if lower_better else mine > rival
-                    d.text((mine_x, mid), text, font=get_font(24, True), fill=CARD_TEXT, anchor="rm")
-                    if text != fmt.format(rival):  # 화면에 같은 숫자로 보이면 표시하지 않는다
-                        d.text((mine_x - d.textlength(text, font=get_font(24, True)) - 10, mid), "▲" if ahead else "▼",
-                               font=get_font(17), fill=QUEUE_COLORS[0] if ahead else BEHIND_COLOR, anchor="rm")
-                    d.text((rival_x, mid), fmt.format(rival), font=get_font(22), fill=CARD_SUB, anchor="rm")
+                d.text((x + 14, mid), label, font=get_font(21), fill=CARD_SUB, anchor="lm")
+                d.text((mine_x, mid), mine, font=get_font(22, True), fill=CARD_TEXT, anchor="rm")
+                if ahead is not None:
+                    draw_mark(d, mine_x - d.textlength(mine, font=get_font(22, True)) - 8, mid, ahead)
+                d.text((rival_x, mid), rival, font=get_font(20), fill=CARD_SUB, anchor="rm")
                 y += row_h
             y += gap
     return png_bytes(img)
 
 
-def send_reports(friends, state, champs_by_name):
-    """친구마다 랭크 리포트 한 장씩. 한 명이 실패해도 나머지는 계속한다."""
+def send_reports(friends, state, champs_by_name, ver):
+    """친구마다 요약 한 장, 상세 한 장. 한 명이 실패해도 나머지는 계속한다."""
     cache, skipped = {}, []
 
     def one(puuid, rid):
@@ -1498,15 +1731,17 @@ def send_reports(friends, state, champs_by_name):
             return
         e = state["rank"].get(puuid, {}).get("RANKED_SOLO_5x5")
         tier = f"솔랭 {tier_text(e['tier'], e['rank'])} {e['lp']}LP" if entry_score(e) is not None else "솔랭 배치 전"
-        post_webhook({"username": BOT_NAME, "content": ""},
-                     image_bytes=render_report(display_name(rid), tier, games, champs_by_name), filename="report.png")
-        time.sleep(1)
+        stats, name = summarize(games), display_name(rid)
+        for image in (render_report(name, tier, games, stats, champs_by_name, ver),
+                      render_details(name, games[0]["position"], stats)):
+            post_webhook({"username": BOT_NAME, "content": ""}, image_bytes=image, filename="report.png")
+            time.sleep(1)
 
     for puuid, rid in friends.items():
         run_safely("랭크 리포트", one, puuid, rid)
     if skipped:
-        post_webhook({"username": BOT_NAME,
-                      "content": f"📈 {', '.join(skipped)} 님은 최근 랭크가 {REPORT_MIN_GAMES}판이 안 돼서 이번 리포트는 쉬어요."})
+        post_webhook({"username": BOT_NAME, "content": f"📈 {', '.join(skipped)} 님은 주 라인 랭크가 "
+                                                       f"{REPORT_MIN_GAMES}판이 안 돼서 이번 리포트는 쉬어요."})
 
 
 # ---------------------------------------------------------------- 게임 결과 알림
@@ -1695,7 +1930,7 @@ def main():
 
     save_state(state)
     if os.environ.get("POST_REPORT") == "true":  # 몇 분 걸려서 상태를 저장한 뒤에 만든다
-        run_safely("랭크 리포트", send_reports, friends, state, champs_by_name)
+        run_safely("랭크 리포트", send_reports, friends, state, champs_by_name, champ_ver)
     print(f"완료: 플레이어 {len(friends)}명 확인, 시작 알림 {starts_sent}개, 결과 알림 {results_sent}개, "
           f"승급 알림 {promos_sent}개, 요약 {daily_sent + weekly_sent}개 전송")
 

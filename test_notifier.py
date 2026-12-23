@@ -114,35 +114,64 @@ def test_weekly_titles():
 
 def test_ranked_report():
     match, timeline = make_match("KR_1", queue=420)
-    kill = {"type": "CHAMPION_KILL", "timestamp": 300_000, "killerId": 2, "victimId": 7}
-    timeline["info"]["frames"][5]["events"] = [kill, {**kill, "victimId": 8}, {**kill, "timestamp": 950_000}]
+
+    def kill(minute, killer, victim, helpers=(), x=7000, y=7000):
+        return {"type": "CHAMPION_KILL", "timestamp": minute * 60_000, "killerId": killer, "victimId": victim,
+                "assistingParticipantIds": list(helpers), "position": {"x": x, "y": y}}
+
+    # 참가자 3번(미드) 기준: 상대 미드 8번, 아군 정글 2번, 상대 정글 7번
+    timeline["info"]["frames"][5]["events"] = [
+        {"type": "LEVEL_UP", "participantId": 3, "level": 2, "timestamp": 90_000},
+        {"type": "LEVEL_UP", "participantId": 8, "level": 2, "timestamp": 95_000},
+        kill(3, 3, 8),                                  # 6렙 전 솔로킬
+        {"type": "LEVEL_UP", "participantId": 3, "level": 6, "timestamp": 360_000},
+        kill(7, 3, 8, [2]),                             # 정글과 함께 잡은 킬
+        kill(9, 3, 10, x=13_500, y=2000),               # 바텀 로밍 킬
+        kill(10, 8, 3, [7]),                            # 갱킹 사망
+        kill(20, 1, 6), kill(20.1, 3, 7), kill(20.2, 9, 3)]  # 한타
     for frame in timeline["info"]["frames"]:
         for f in frame["participantFrames"].values():
             f["level"] = 9
-    g = bot.report_game(match, timeline, "p1")
-    assert g["values"]["15분 전 킬 관여"] == (2, 0) and g["values"]["다른 라인 킬 관여"] == (1, 0)
-    assert g["gaps"][15] == [-5, -500, -50] and 30 not in g["gaps"]
-    assert g["values"]["적 정글 몬스터"] == (None, None)
-    assert bot.report_game(match, None, "p1")["gaps"] == {}
+    match["info"]["teams"] = [{"teamId": 100, "objectives": {"dragon": {"kills": 3}}}]
+    v = bot.report_game(match, timeline, "p2")["values"]
+    assert v["전체 솔로킬"] == (1, 0) and v["6렙 전 솔로킬"] == (1, 0) and v["6~10렙 솔로킬"] == (0, 0)
+    assert v["6~10렙 갱킹 킬"][0] == 1 and v["15분 전 갱킹 사망"][0] == 1
+    assert v["15분 전 로밍 킬"] == (1, 0) and v["15분 전 로밍 사망"][0] == 0
+    assert v["선 2렙"] == (1, 0) and v["선 3렙"] == (None, None)
+    assert v["한타 참여율"] == (1, 0) and v["한타 사망률"] == (1, None)
+    assert v["팀 용 처치"] == (3, None) and v["적 정글 몬스터"] == (None, None)
+    assert bot.report_game(match, timeline, "p1")["values"]["15분 전 로밍 킬"] == (None, None)  # 정글은 로밍 제외
+    assert bot.report_game(match, None, "p2")["gaps"] == {}
+    assert bot.in_lane("TOP", 1500, 9000) and bot.in_lane("TOP", 6000, 13_500) and not bot.in_lane("TOP", 7000, 7000)
+    assert bot.in_lane("UTILITY", 13_000, 6000) and not bot.in_lane("BOTTOM", 1500, 9000)
 
-    # 다시하기는 빼고 20판을 채우며, 같은 판은 다시 조회하지 않는다
+    # 다른 라인(p2는 최근 판 3개가 탑)과 다시하기는 빼고 주 라인 20판을 채운다
     calls = []
 
     def fake_get(path, params=None, **k):
         calls.append(path)
         if path.endswith("/ids"):
             start = {420: 0, 440: 100, 710: 200}[params["queue"]]  # 5인 랭크가 가장 최근
-            return [f"KR_{start + i}" for i in range(8)]
+            return [f"KR_{start + i}" for i in range(10)]
         if path.endswith("/timeline"):
             return timeline
-        return make_match("KR_0", minutes=3)[0] if path.endswith("/KR_207") else match
+        mid = path.rsplit("_", 1)[1]
+        out = make_match("KR_0", minutes=3 if mid == "209" else 30)[0]
+        if mid in ("208", "207", "206"):
+            for p in out["info"]["participants"]:
+                p["teamPosition"] = {"MIDDLE": "TOP", "TOP": "MIDDLE"}.get(p["teamPosition"], p["teamPosition"])
+        return out
 
     bot.riot_get = fake_get
+    bot.get_icon = lambda key, ver, size: bot.Image.new("RGB", (size, size))
+    games = bot.ranked_games("p2", {})
+    assert len(games) == 20 and {g["position"] for g in games} == {"MIDDLE"}
+    assert sum(c.endswith("/timeline") for c in calls) == 20 and len(calls) == 3 + 24 + 20
     posts = []
-    bot.post_webhook = lambda payload, image_bytes=None, **k: posts.append((payload["content"], image_bytes))
-    bot.send_reports({"p1": "친구#KR1", "p7": "둘째#KR1"}, {"rank": {}}, {})
-    assert len(posts) == 2 and all(p[1] for p in posts) and len(calls) == 2 * 3 + 1 + 20 * 2
-    assert "/lol/match/v5/matches/KR_200" in calls and "/lol/match/v5/matches/KR_0" not in calls
+    bot.post_webhook = lambda payload, image_bytes=None, **k: posts.append(image_bytes)
+    calls.clear()
+    bot.send_reports({"p2": "친구#KR1", "p7": "둘째#KR1"}, {"rank": {}}, {}, None)
+    assert len(posts) == 4 and all(posts) and len(calls) == 2 * 3 + 24 + 20  # 같은 판은 한 번만 조회
 
 
 def test_new_metric_fields_refill():

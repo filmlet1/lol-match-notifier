@@ -45,7 +45,7 @@ cron-job.org (5분마다)
 
 | 파일 | 역할 |
 |---|---|
-| `lol_notifier.py` | 봇 전체 코드 (약 1,700줄, 단일 파일) |
+| `lol_notifier.py` | 봇 전체 코드 (약 1,900줄, 단일 파일) |
 | `.github/workflows/lol-notifier.yml` | GitHub Actions 워크플로 |
 | `test_notifier.py` | 네트워크 없이 도는 점검 (`python test_notifier.py`) |
 | `CLAUDE.md` | 이 안내서 |
@@ -133,7 +133,7 @@ cron-job.org (5분마다)
 
 - `test_webhook`: 디스코드에 연결 테스트 메시지 전송
 - `post_analysis`: 쌓인 전적을 분석한 그림을 전적 채널에 바로 한 번 올림 (월요일 자동 전송과 별개)
-- `post_report`: 친구마다 최근 랭크(솔랭·자랭·5인 랭크 합산) 20판 리포트 이미지를 전적 채널에 올림 (`send_reports`). 비교 대상은 같은 판의 맞라이너이고 앞서면 파란 ▲, 뒤처지면 빨간 ▼ (개선용으로 사용자가 요청). 경기당 API 2회라 2분에 100회 한도에 걸려 10분쯤 걸리고, 그동안 5분 주기 실행은 기다린다.
+- `post_report`: 친구마다 **가장 많이 가는 라인 하나**의 최근 랭크(솔랭·자랭·5인 랭크 합산) 20판 리포트를 전적 채널에 올림 (`send_reports`). 그림 2장: 요약(챔피언 초상화 포함), 상세 지표. 지표는 `REPORT_SECTIONS`에서 바꾼다. 한타·로밍·갱킹은 타임라인으로 직접 정한 기준이라 전적 사이트 값과 다를 수 있다. 비교 대상은 같은 판의 맞라이너이고 앞서면 파란 ▲, 뒤처지면 빨간 ▼ (개선용으로 사용자가 요청). 경기당 API 2회라 2분에 100회 한도에 걸려 10분쯤 걸리고, 그동안 5분 주기 실행은 기다린다.
 - `export_data`: `state/`의 CSV 2개(`matches.csv`, `metrics.csv`)를 Artifacts(`match-data`, 7일 보관)로 내려받기 (엑셀 한글 깨짐 방지를 위해 utf-8-sig)
 
 ---
