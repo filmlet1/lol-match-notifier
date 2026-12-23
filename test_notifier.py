@@ -36,6 +36,7 @@ def test_metric_row():
     r = bot.metric_row(match, timeline, "p6")  # 레드팀 정글, 상대는 p1
     assert (r["position"], r["gold_diff15"], r["xp_diff15"], r["cs_diff15"]) == ("JUNGLE", 500, 50, 5)
     assert (r["kill_part"], r["dmg_share"], r["cs_min"], r["objectives"]) == (0.5, 0.1333, 6.0, 3)
+    assert (r["vision_diff"], r["objectives_diff"]) == (0, 0)
     assert "gold_diff15" not in bot.metric_row(*make_match("KR_2", minutes=14), "p6")  # 15분 전 종료
     assert "gold_diff15" not in bot.metric_row(match, None, "p6")
 
@@ -82,6 +83,75 @@ def test_collect_and_board():
     assert bot.update_leaderboard(friends, state) == 0 and not sent
     bot.update_leaderboard(friends, state, True)
     assert [s[0] for s in sent] == ["patch"] * 3
+
+
+def test_result_embed():
+    match, _ = make_match("KR_1")
+    match["info"]["participants"][1].update(kills=14, deaths=0, pentaKills=1)
+    bot.riot_get = lambda *a, **k: None
+    state = {"best_kills": {"p1": 12}, "streak": {"p1": 2}, "mastery": {}}
+    embed = bot.build_result_embed(match, {"p1": "친구#KR1", "p2": "둘째#KR1"}, state, None, {})
+    assert embed["title"] == "😆 5인 랭크 승리" and embed["fields"][0]["name"] == "친구 · Ahri"
+    assert embed["fields"][0]["value"].split("\n")[0] == "`🏆 펜타킬` `🛡️ 노데스` `📈 최고 킬 경신 12→14` `🔥 3연승 중`"
+    both = bot.build_result_embed(match, {"p1": "친구#KR1", "p7": "둘째#KR1"}, state, None, {})
+    assert both["title"] == "5인 랭크 결과" and both["fields"][1]["name"].startswith("🥲 패배")
+
+
+def test_weekly_titles():
+    end = datetime.now(bot.KST)
+    start = end - timedelta(days=7)
+    when = (end - timedelta(days=1)).isoformat()
+    with open(bot.METRICS_PATH, "w", encoding="utf-8-sig", newline="") as f:
+        w = bot.csv.DictWriter(f, fieldnames=bot.METRIC_FIELDS)
+        w.writeheader()
+        for puuid, gold, vision in [("a", 300, -1), ("b", -50, -0.5)] * 3 + [("c", 9000, 9)]:  # c는 판 수 부족
+            w.writerow({"match_id": "m", "puuid": puuid, "game_end_kst": when, "gold_diff15": gold, "vision_diff": vision})
+    rows = [{"puuid": p, "riot_id": p + "#KR1", "champion": "아리", "win": w}
+            for p, w in [("a", 1), ("a", 1), ("a", 0), ("b", 0), ("b", 0), ("b", 1), ("c", 1)]]
+    lines = bot.weekly_titles(rows, start, end)
+    assert lines == ["💰 15분 부자 **a** · 15분에 상대보다 +300골드", "⭐ 간판 픽 **a**의 아리 · 3판 2승"], lines
+
+
+def test_ranked_report():
+    match, timeline = make_match("KR_1", queue=420)
+    kill = {"type": "CHAMPION_KILL", "timestamp": 300_000, "killerId": 2, "victimId": 7}
+    timeline["info"]["frames"][5]["events"] = [kill, {**kill, "victimId": 8}, {**kill, "timestamp": 950_000}]
+    for frame in timeline["info"]["frames"]:
+        for f in frame["participantFrames"].values():
+            f["level"] = 9
+    g = bot.report_game(match, timeline, "p1")
+    assert g["values"]["15분 전 킬 관여"] == (2, 0) and g["values"]["다른 라인 킬 관여"] == (1, 0)
+    assert g["gaps"][15] == [-5, -500, -50] and 30 not in g["gaps"]
+    assert g["values"]["적 정글 몬스터"] == (None, None)
+    assert bot.report_game(match, None, "p1")["gaps"] == {}
+
+    # 다시하기는 빼고 20판을 채우며, 같은 판은 다시 조회하지 않는다
+    calls = []
+
+    def fake_get(path, params=None, **k):
+        calls.append(path)
+        if path.endswith("/ids"):
+            start = {420: 0, 440: 100, 710: 200}[params["queue"]]  # 5인 랭크가 가장 최근
+            return [f"KR_{start + i}" for i in range(8)]
+        if path.endswith("/timeline"):
+            return timeline
+        return make_match("KR_0", minutes=3)[0] if path.endswith("/KR_207") else match
+
+    bot.riot_get = fake_get
+    posts = []
+    bot.post_webhook = lambda payload, image_bytes=None, **k: posts.append((payload["content"], image_bytes))
+    bot.send_reports({"p1": "친구#KR1", "p7": "둘째#KR1"}, {"rank": {}}, {})
+    assert len(posts) == 2 and all(p[1] for p in posts) and len(calls) == 2 * 3 + 1 + 20 * 2
+    assert "/lol/match/v5/matches/KR_200" in calls and "/lol/match/v5/matches/KR_0" not in calls
+
+
+def test_new_metric_fields_refill():
+    with open(bot.METRICS_PATH, "w", encoding="utf-8-sig") as f:
+        f.write("match_id,puuid\nKR_0,p1\n")
+    bot.riot_get = lambda path, **k: None
+    state = {}
+    bot.collect_metrics(state, {})
+    assert os.path.exists(bot.METRICS_PATH + ".old") and state["metrics_backlog"] > 0
 
 
 def test_new_queue_is_baseline_first():

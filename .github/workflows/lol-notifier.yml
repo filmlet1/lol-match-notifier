@@ -17,6 +17,10 @@ on:
         description: "전적 채널에 분석 그림 올리기"
         type: boolean
         default: false
+      post_report:
+        description: "친구마다 최근 랭크 20판 리포트 올리기 (10분쯤 걸림)"
+        type: boolean
+        default: false
 
 concurrency:
   group: lol-notifier
@@ -25,7 +29,7 @@ concurrency:
 jobs:
   notify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25   # 랭크 리포트는 Riot API 한도 때문에 오래 걸림
     steps:
       - name: Webhook test
         if: ${{ inputs.test_webhook }}
@@ -81,6 +85,7 @@ jobs:
           RIOT_PLAYERS: ${{ secrets.RIOT_PLAYERS }}
           LEADERBOARD_WEBHOOK_URL: ${{ secrets.LEADERBOARD_WEBHOOK_URL }}
           POST_ANALYSIS: ${{ inputs.post_analysis }}
+          POST_REPORT: ${{ inputs.post_report }}
         run: python lol_notifier.py
 
       - name: Save state
